@@ -1,0 +1,74 @@
+namespace openui
+
+priv fn cleaned(s: str) -> str {
+    let c = cleaner_new()
+    clean(mut c, s)
+    std.text.from_utf8_lossy(c.out.view_range(c.range.from, c.range.to))
+}
+
+test "a program without fences is only trimmed" {
+    assert cleaned("  root = Card()\n ") == "root = Card()"
+}
+test "fences and prose around them go" {
+    assert cleaned("Here:\n```openui\nroot = Card()\n```\nDone") == "root = Card()"
+    assert cleaned("```openui root = Card([\n])\n```") == "root = Card([\n])"
+    assert cleaned("```root = Card()\n```") == "root = Card()"
+    assert cleaned("```openui\nroot = A(") == "root = A("
+}
+test "a stray closing fence keeps the program" {
+    assert cleaned("root = Card()\n```") == "root = Card()"
+}
+test "a script block is skipped" {
+    assert cleaned("```openui-js\nx = 1\n```\n```openui\nroot = A()\n```") == "root = A()"
+}
+test "a fence inside a string is text" {
+    assert cleaned("```\nroot = T(\"a\n```\nb\")\n```") == "root = T(\"a\n```\nb\")"
+}
+test "comments go, except inside strings" {
+    assert cleaned("a = 1 // one\n# two\nb = \"http://x # y\"") == "a = 1\n\nb = \"http://x # y\""
+}
+test "a comment mark at the very end goes" {
+    assert cleaned("#") == ""
+    assert cleaned("a = 1 //") == "a = 1"
+    assert cleaned("a = 1 /") == "a = 1 /"
+}
+test "text cleaned in pieces is text cleaned at once" {
+    for s in ["a = 1 // x\nb = \"//#\" # y\n", "x = 'it\\'s' // '\n# z", "/ / // /", "s = \"a\\\\\" # c"] {
+        let b: [u8] = s
+        for size in 1..4u64 {
+            let c = cleaner_new()
+            let i: u64 = 0
+            while i < b.len {
+                let end = std.num.min(i + size, b.len)
+                clean_more(mut c, b[..end], i)
+                i = end
+            }
+            assert std.text.from_utf8_lossy(c.out.view_range(c.range.from, c.range.to)) == cleaned(s)
+        }
+    }
+}
+test "missing closers are added in order" {
+    let out = std.bytes.Bytes.new()
+    let open: Vec<u8> = []
+    assert auto_close(mut out, "root = A([\"x\\", mut open)
+    assert (out.to_str() ?? "") == "\\\"])"
+    out.clear()
+    assert !auto_close(mut out, "root = A(1)", mut open)
+    assert out.is_empty()
+}
+test "json text survives a round trip" {
+    let a = arena_new()
+    let id = read_json(mut a, "{\"k\":[1,-2.5e3,\"a\\u00e9\\ud83d\\ude00\\n\",null,true]}") ?? NONE
+    let list = field(a, id, "k")
+    let s = kid(a, at(a, list).w + 2)
+    let out = std.bytes.Bytes.new()
+    push_quoted(mut out, text_of(a, s))
+    assert (out.to_str() ?? "") == "\"aé😀\\n\""
+    assert num_of(at(a, kid(a, at(a, list).w + 1))) == -2500.0
+}
+test "bad json is refused" {
+    for s in ["", "{", "[1,]", "01", "\"\\x\"", "tru", "1 2", "{\"a\" 1}"] {
+        let a = arena_new()
+        assert (read_json(mut a, s) ?? NONE) == NONE
+    }
+}

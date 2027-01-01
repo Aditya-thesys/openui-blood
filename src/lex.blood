@@ -1,0 +1,202 @@
+/// Text to tokens. Never fails: characters with no meaning are skipped and unclosed strings end
+/// with the input.
+namespace openui
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum T {
+    End
+    Newline
+    LParen
+    RParen
+    LBrack
+    RBrack
+    LBrace
+    RBrace
+    Comma
+    Colon
+    Equals
+    True
+    False
+    Null
+    Str
+    Num
+    Ident
+    Type
+    State
+    At
+    Dot
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    EqEq
+    NotEq
+    Greater
+    Less
+    GreaterEq
+    LessEq
+    And
+    Or
+    Not
+    Question
+}
+
+@derive(Copy)
+priv struct Token { priv t: T, priv start: u32, priv v: u64 }
+
+priv fn lex(mut a: Arena, mut out: Vec<Token>, src: [u8], base: u64) {
+    let i: u64 = 0
+    let last = T.Newline
+    while i < src.len {
+        let c = src[i]
+        let start = i
+        let v: u64 = 0
+        let t: T = match c {
+            ' ' | '\t' | '\r' => { i += 1; continue }
+            '\n' => .Newline
+            '(' => .LParen
+            ')' => .RParen
+            '[' => .LBrack
+            ']' => .RBrack
+            '{' => .LBrace
+            '}' => .RBrace
+            ',' => .Comma
+            ':' => .Colon
+            '.' => .Dot
+            '?' => .Question
+            '+' => .Plus
+            '*' => .Star
+            '%' => .Percent
+            '=' => if next_is(src, i, '=') { i += 1; .EqEq } else { .Equals }
+            '!' => if next_is(src, i, '=') { i += 1; .NotEq } else { .Not }
+            '>' => if next_is(src, i, '=') { i += 1; .GreaterEq } else { .Greater }
+            '<' => if next_is(src, i, '=') { i += 1; .LessEq } else { .Less }
+            '&' => { if next_is(src, i, '&') { i += 1 }; .And }
+            '|' => { if next_is(src, i, '|') { i += 1 }; .Or }
+            '#' => { i = line_end(src, i); continue }
+            '/' => {
+                if next_is(src, i, '/') { i = line_end(src, i); continue }
+                .Slash
+            }
+            '"' => {
+                let end = plain_end(src, i + 1, '"')
+                if end < src.len && src[end] == '"' {
+                    v = add(mut a, .Str, 0, (end - i - 1).to_u32(), base + i + 1).to_u64()
+                    i = end
+                } else {
+                    v = lex_escaped(mut a, src, mut i).to_u64()
+                }
+                .Str
+            }
+            '\'' => { v = lex_single(mut a, src, mut i).to_u64(); .Str }
+            '$' | '@' => {
+                if i + 1 >= src.len || !is_letter(src[i + 1]) { i += 1; continue }
+                let end = word_end(src, i + 1)
+                v = intern(mut a, src[if c == '$' { i } else { i + 1 }..end]).to_u64()
+                i = end - 1
+                if c == '$' { .State } else { .At }
+            }
+            _ => {
+                if is_letter(c) {
+                    let end = word_end(src, i)
+                    let word = src[i..end]
+                    i = end - 1
+                    if c == 't' && same_bytes(word, "true") { .True }
+                    else if c == 'f' && same_bytes(word, "false") { .False }
+                    else if c == 'n' && same_bytes(word, "null") { .Null }
+                    else {
+                        v = intern(mut a, word).to_u64()
+                        if c <= 'Z' { .Type } else { .Ident }
+                    }
+                } else if is_digit(c) || (c == '-' && i + 1 < src.len && is_digit(src[i + 1]) && !ends_value(last)) {
+                    let end = number_end(src, i)
+                    // An exponent without digits is not a number, as in JavaScript.
+                    let x = if is_digit(src[end - 1]) { read_decimal(src[i..end]) } else { std.f64.NAN }
+                    v = x.to_bits()
+                    i = end - 1
+                    .Num
+                } else if c == '-' { .Minus }
+                else { i += 1; continue }
+            }
+        }
+        i += 1
+        last = t
+        out.push(Token { t, start: start.to_u32(), v })
+    }
+    out.push(Token { t: .End, start: src.len.to_u32(), v: 0 })
+}
+
+@inline
+priv fn next_is(s: [u8], i: u64, c: u8) -> bool { i + 1 < s.len && s[i + 1] == c }
+
+@inline
+priv fn ends_value(t: T) -> bool {
+    match t {
+        .Num | .Str | .Ident | .Type | .RParen | .RBrack | .True | .False | .Null | .State | .At => true
+        _ => false
+    }
+}
+
+@inline
+priv fn word_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len && is_word(s[i]) { i += 1 }
+    i
+}
+
+priv fn number_end(s: [u8], from: u64) -> u64 {
+    let i = if s[from] == '-' { from + 1 } else { from }
+    while i < s.len && is_digit(s[i]) { i += 1 }
+    if i + 1 < s.len && s[i] == '.' && is_digit(s[i + 1]) {
+        i += 1
+        while i < s.len && is_digit(s[i]) { i += 1 }
+    }
+    if i < s.len && (s[i] | 32) == 'e' {
+        i += 1
+        if i < s.len && (s[i] == '+' || s[i] == '-') { i += 1 }
+        while i < s.len && is_digit(s[i]) { i += 1 }
+    }
+    i
+}
+
+@cold
+priv fn lex_escaped(mut a: Arena, src: [u8], mut i: u64) -> u32 {
+    let from = i + 1
+    let j = from
+    let closed = false
+    while j < src.len {
+        if src[j] == '\\' { j += 2 }
+        else if src[j] == '"' { closed = true; break }
+        else { j += 1 }
+    }
+    let end = if j > src.len { src.len } else { j }
+    i = if closed { j } else { src.len - 1 }
+    let start = a.text.len()
+    if !unescape(mut a.text, src[from..end]) {
+        // Not JSON: keep the raw text, without a quote the lexer read as escaped at the very end.
+        let raw = if !closed && end > from && src[end - 1] == '"' { end - 1 } else { end }
+        a.text.push_bytes(src[from..raw])
+    }
+    end_text(mut a, start)
+}
+
+priv fn lex_single(mut a: Arena, src: [u8], mut i: u64) -> u32 {
+    let start = a.text.len()
+    let j = i + 1
+    while j < src.len && src[j] != '\'' {
+        if src[j] == '\\' {
+            j += 1
+            if j < src.len {
+                a.text.push_byte(match src[j] { 'n' => '\n', 't' => '\t', c => c })
+                j += 1
+            }
+        } else {
+            a.text.push_byte(src[j])
+            j += 1
+        }
+    }
+    i = if j < src.len { j } else { src.len - 1 }
+    end_text(mut a, start)
+}

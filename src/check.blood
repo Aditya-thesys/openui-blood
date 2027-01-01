@@ -1,0 +1,296 @@
+/// Errors, and checking values against a library's shapes.
+namespace openui
+
+/// Why part of a program was dropped or changed.
+@derive(Copy, Eq)
+@repr(u8)
+pub enum Code {
+    MissingRequired
+    NullRequired
+    UnknownComponent
+    InlineReserved
+    ExcessArgs
+    TypeMismatch
+    UnknownFunction
+    QueryCycle
+    NoRoot
+}
+
+/// The code as lang-core spells it, such as `missing-required`.
+pub fn Code.name(c: Code) -> str {
+    match c {
+        .MissingRequired => "missing-required"
+        .NullRequired => "null-required"
+        .UnknownComponent => "unknown-component"
+        .InlineReserved => "inline-reserved"
+        .ExcessArgs => "excess-args"
+        .TypeMismatch => "type-mismatch"
+        .UnknownFunction => "unknown-function"
+        .QueryCycle => "query-cycle"
+        .NoRoot => "no-root"
+    }
+}
+
+@derive(Copy)
+priv struct IssueData {
+    priv code: Code
+    priv warning: bool
+    priv component: u32
+    priv path: u32
+    priv message: u32
+    priv statement: u32
+}
+
+priv const INVALID: u32 = 0xffff_fffe
+
+priv const INDEX_PART: u64 = 0x1_0000_0000
+
+priv fn report(mut p: Parser, code: Code, component: u32, message_from: u64) {
+    let message = end_text(mut p.lib.arena, message_from)
+    let path = path_text(mut p)
+    p.issues.push(IssueData { code, warning: false, component, path, message, statement: p.current })
+}
+
+priv fn path_text(mut p: Parser) -> u32 {
+    if p.path.is_empty() { return EMPTY_TEXT }
+    let from = p.lib.arena.text.len()
+    push_path(mut p)
+    end_text(mut p.lib.arena, from)
+}
+
+priv fn push_path(mut p: Parser) {
+    for i in 0..p.path.len() {
+        let part = p.path[i]
+        p.lib.arena.text.push_byte('/')
+        if part >= INDEX_PART { p.lib.arena.text.push_u64(part - INDEX_PART) }
+        else { push_text(mut p.lib.arena, part.to_u32()) }
+    }
+}
+
+priv fn report_mismatch(mut p: Parser, component: u32, expected: u32, actual: u32) {
+    let from = p.lib.arena.text.len()
+    p.lib.arena.text.push_str("field \"")
+    push_path(mut p)
+    p.lib.arena.text.push_str("\" expects ")
+    if expected == 0 { p.lib.arena.text.push_str("a literal value") } else { push_text(mut p.lib.arena, expected) }
+    p.lib.arena.text.push_str(" but got ")
+    push_text(mut p.lib.arena, actual)
+    report(mut p, .TypeMismatch, component, from)
+}
+
+priv fn report_required(mut p: Parser, component: u32, present: bool, signature: u32) {
+    let from = p.lib.arena.text.len()
+    p.lib.arena.text.push_str(if present { "required field \"" } else { "missing required field \"" })
+    push_path(mut p)
+    p.lib.arena.text.push_str(if present { "\" cannot be null" } else { "\"" })
+    if signature != 0 {
+        p.lib.arena.text.push_str(" — signature: ")
+        push_text(mut p.lib.arena, signature)
+    }
+    report(mut p, if present { .NullRequired } else { .MissingRequired }, component, from)
+}
+
+priv fn report_excess(mut p: Parser, component: u32, declared: u64, got: u64) {
+    let from = p.lib.arena.text.len()
+    push_text(mut p.lib.arena, component)
+    p.lib.arena.text.push_str(" takes ")
+    p.lib.arena.text.push_u64(declared)
+    p.lib.arena.text.push_str(" arg(s), got ")
+    p.lib.arena.text.push_u64(got)
+    p.lib.arena.text.push_str(" (")
+    p.lib.arena.text.push_u64(got - declared)
+    p.lib.arena.text.push_str(" excess dropped)")
+    report(mut p, .ExcessArgs, component, from)
+}
+
+priv fn report_text(mut p: Parser, code: Code, component: u32, a: str, b: u32, c: str, d: u32) {
+    let from = p.lib.arena.text.len()
+    p.lib.arena.text.push_str(a)
+    if b != 0 { push_text(mut p.lib.arena, b) }
+    p.lib.arena.text.push_str(c)
+    if d != 0 { push_text(mut p.lib.arena, d) }
+    report(mut p, code, component, from)
+}
+
+priv fn report_unknown_component(mut p: Parser, component: u32) {
+    let known = p.lib.available
+    let any = at(p.lib.arena, known).n > 0
+    report_text(mut p, .UnknownComponent, component, "Unknown component \"", component,
+        if any { "\" — not found in catalog or builtins. Available components: " } else { "\" — not found in catalog or builtins" }, known)
+}
+
+priv fn report_unknown_function(mut p: Parser, name: u32) {
+    report_text(mut p, .UnknownFunction, name, "Unknown function \"@", name,
+        "\": not a built-in or action step. The call evaluates to null", 0)
+}
+
+priv fn type_text(mut a: Arena, id: u32) -> u32 {
+    add_text(mut a, match at(a, id).tag {
+        .Arr => "array"
+        .Bool => "boolean"
+        .Num => "number"
+        .Str => "string"
+        .Undefined => "undefined"
+        _ => "object"
+    })
+}
+
+@inline
+priv fn replacement(required: bool, fallback: u32) -> u32 {
+    if fallback != UNDEFINED { fallback } else if required { INVALID } else { UNDEFINED }
+}
+
+priv fn check(mut p: Parser, value: u32, shape: u32, component: u32) -> u32 {
+    if shape == 0 { return value }
+    let v = at(p.lib.arena, value)
+    if v.tag == .Undefined || v.tag == .Null || is_expr(v.tag) { return value }
+    let s = p.lib.shapes[shape.to_u64()]
+    if v.tag == .Element {
+        if s.kind == .Slot || (s.type_name == 0 && !s.literal) { return value }
+        let from = p.lib.arena.text.len()
+        p.lib.arena.text.push_str("component \"")
+        let kind = p.lib.arena.elements[v.w].kind
+        push_text(mut p.lib.arena, name_text(p.lib.arena, kind))
+        p.lib.arena.text.push_byte('"')
+        let actual = end_text(mut p.lib.arena, from)
+        report_mismatch(mut p, component, s.type_name, actual)
+        return INVALID
+    }
+    match s.kind {
+        .Any => value
+        .Slot => {
+            if s.expected == 0 { return value }
+            let actual = if v.tag == .Obj { add_text(mut p.lib.arena, "plain object") } else { type_text(mut p.lib.arena, value) }
+            report_mismatch(mut p, component, s.expected, actual)
+            INVALID
+        }
+        .Object => check_object(mut p, value, s, component)
+        .Array => check_array(mut p, value, s, component)
+        .Leaf => {
+            if s.literal {
+                // A partial literal may still grow into an allowed one.
+                if p.partial || (v.tag != .Str && v.tag != .Num && v.tag != .Bool) { return value }
+                let c = at(p.lib.arena, s.choices)
+                for i in 0..c.n.to_u64() {
+                    if same_scalar(p.lib.arena, kid(p.lib.arena, c.w + i), value) { return value }
+                }
+                p.scratch.clear()
+                write_plain(mut p.scratch, p.lib.arena, value)
+                let actual = add_text(mut p.lib.arena, p.scratch)
+                report_mismatch(mut p, component, s.expected, actual)
+                return INVALID
+            }
+            let fits = match s.scalar {
+                .None => true
+                .Text => v.tag == .Str
+                .Number => v.tag == .Num
+                .Flag => v.tag == .Bool
+            }
+            if fits { return value }
+            let actual = type_text(mut p.lib.arena, value)
+            report_mismatch(mut p, component, s.expected, actual)
+            INVALID
+        }
+    }
+}
+
+@inline
+priv fn same_scalar(a: Arena, x: u32, y: u32) -> bool {
+    let n = at(a, x)
+    let m = at(a, y)
+    if n.tag != m.tag { return false }
+    match n.tag {
+        .Str => same_text(a, x, y)
+        .Num => num_of(n) == num_of(m) || (num_of(n).is_nan() && num_of(m).is_nan())
+        _ => x == y
+    }
+}
+
+priv fn check_object(mut p: Parser, value: u32, s: Shape, component: u32) -> u32 {
+    if at(p.lib.arena, value).tag != .Obj {
+        let actual = type_text(mut p.lib.arena, value)
+        report_mismatch(mut p, component, s.type_name, actual)
+        return INVALID
+    }
+    let out = value
+    let bad = false
+    // While streaming, a missing key may still arrive.
+    if !p.partial {
+        for i in s.required.from..s.required.to {
+            let k = p.lib.shape_keys[i]
+            let now = field_id(p.lib.arena, value, k.key)
+            let shape = p.lib.shapes[k.shape.to_u64()]
+            if now == NULL && shape.nullable { continue }
+            if now != NONE && now != NULL && now != UNDEFINED { continue }
+            if shape.fallback != UNDEFINED {
+                p.keepable = false
+                out = with_field(mut p.lib.arena, out, k.key, shape.fallback)
+                continue
+            }
+            p.path.push(k.key.to_u64())
+            report_required(mut p, component, now != NONE, 0)
+            p.path.truncate(p.path.len() - 1)
+            bad = true
+        }
+    }
+    for i in s.props.from..s.props.to {
+        let k = p.lib.shape_keys[i]
+        let now = field_id(p.lib.arena, value, k.key)
+        if now == NONE { continue }
+        p.path.push(k.key.to_u64())
+        let next = check(mut p, now, k.shape, component)
+        p.path.truncate(p.path.len() - 1)
+        if next == INVALID {
+            next = replacement(k.required, p.lib.shapes[k.shape.to_u64()].fallback)
+            if next == INVALID { bad = true; continue }
+        }
+        if next != now { out = with_field(mut p.lib.arena, out, k.key, next) }
+    }
+    if bad { INVALID } else { out }
+}
+
+priv fn with_field(mut a: Arena, obj: u32, key: u32, value: u32) -> u32 {
+    let n = at(a, obj)
+    let base = a.stack.len()
+    let found = false
+    for i in 0..n.n.to_u64() {
+        let k = kid(a, n.w + i * 2)
+        let v = kid(a, n.w + i * 2 + 1)
+        if same_text(a, k, key) {
+            found = true
+            if value == UNDEFINED { continue }
+            v = value
+        }
+        a.stack.push(k)
+        a.stack.push(v)
+    }
+    if !found && value != UNDEFINED {
+        a.stack.push(key)
+        a.stack.push(value)
+    }
+    end_obj(mut a, base)
+}
+
+priv fn check_array(mut p: Parser, value: u32, s: Shape, component: u32) -> u32 {
+    let n = at(p.lib.arena, value)
+    if n.tag != .Arr {
+        let actual = type_text(mut p.lib.arena, value)
+        report_mismatch(mut p, component, s.type_name, actual)
+        return INVALID
+    }
+    if s.items == 0 { return value }
+    let base = p.lib.arena.stack.len()
+    let copied = false
+    for i in 0..n.n.to_u64() {
+        let item = kid(p.lib.arena, n.w + i)
+        p.path.push(INDEX_PART + i)
+        let next = check(mut p, item, s.items, component)
+        p.path.truncate(p.path.len() - 1)
+        if next != item && !copied {
+            copied = true
+            for j in 0..i { p.lib.arena.stack.push(p.lib.arena.kids[n.w + j]) }
+        }
+        if copied && next != INVALID { p.lib.arena.stack.push(next) }
+    }
+    if copied { end_arr(mut p.lib.arena, base) } else { value }
+}

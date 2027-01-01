@@ -1,0 +1,36 @@
+/// Prints a page while a model is still writing it. Run it with `blood run chat.main`.
+namespace chat
+
+const LIBRARY: str = r##"{"root": "Card", "schema": {
+  "properties": {"Card": {}, "Title": {}, "Metric": {}},
+  "$defs": {
+    "Card": {"properties": {"children": {"type": "array"}}, "required": ["children"]},
+    "Title": {"properties": {"text": {"type": "string"}}, "required": ["text"]},
+    "Metric": {"properties": {"label": {"type": "string"}, "value": {"type": "number"}}, "required": ["label", "value"]}
+  }}}"##
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, openui.BadJson } {
+    let ui = openui.Parser.new(openui.Library.from_json(LIBRARY)?)
+    for chunk in ["root = Card([title, rev", "enue])\ntitle = Title(\"This mo", "nth\")\nrevenue = Metric(\"Rev", "enue\", 128", "400)\n"] {
+        ui.push(chunk)
+        show(ui)?
+    }
+    ui.finish()
+    for i in 0..ui.issue_count() { if ui.issue(i) is .Some(e) { std.sys.Stdio.write_out("${e.message}\n")? } }
+}
+
+fn show(ui: openui.Parser) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(root) = ui.root() else { return }
+    let line = ui.component(root) ?? ""
+    if ui.get(root, "children") is .Some(children) {
+        for i in 0..ui.len(children) {
+            let .Some(child) = ui.item(children, i) else { continue }
+            line.push(" | ")
+            line.push(ui.component(child) ?? "")
+            if ui.get(child, "text") is .Some(v) { line.push(" ${ui.to_str(v) ?? ""}") }
+            if ui.get(child, "label") is .Some(v) { line.push(" ${ui.to_str(v) ?? ""}") }
+            if ui.get(child, "value") is .Some(v) { line.push(" ${ui.as_f64(v) ?? 0.0}") }
+        }
+    }
+    std.sys.Stdio.write_out("$line\n")?
+}

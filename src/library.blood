@@ -1,0 +1,438 @@
+/// A component library compiled from its JSON: which components, functions and actions exist, their
+/// parameters in positional order, and the shape each argument must have.
+namespace openui
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum ShapeKind { Any, Slot, Object, Array, Leaf }
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum Scalar { None, Text, Number, Flag }
+
+@derive(Copy)
+priv struct Shape {
+    priv kind: ShapeKind = .Any
+    priv scalar: Scalar = .None
+    priv nullable: bool = false
+    priv literal: bool = false
+    priv type_name: u32 = 0
+    priv hint: u32 = 0
+    priv expected: u32 = 0
+    priv choices: u32 = 0
+    priv fallback: u32 = 0
+    priv items: u32 = 0
+    priv props: Range = Range { from: 0, to: 0 }
+    priv required: Range = Range { from: 0, to: 0 }
+}
+
+@derive(Copy)
+priv struct ShapeKey { priv key: u32, priv shape: u32, priv required: bool }
+
+@derive(Copy)
+priv struct Param { priv key: u32, priv shape: u32, priv fallback: u32, priv required: bool }
+
+@derive(Copy)
+priv struct Component { priv name: u32, priv params: Range, priv signature: u32 }
+
+@derive(Copy)
+priv struct CallDef {
+    priv action: bool
+    priv params: Range
+    priv signature: u32
+}
+
+/// A component library, compiled once and shared by copying it into each [[Parser]] or [[Stream]].
+///
+/// ```blood
+/// let library = openui.Library.from_json(spec)?
+/// ```
+pub struct Library {
+    priv arena: Arena
+    priv mark: Mark
+    priv root: u32
+    priv shapes: Vec<Shape>
+    priv shape_keys: Vec<ShapeKey>
+    priv params: Vec<Param>
+    priv components: Vec<Component>
+    priv calls: Vec<CallDef>
+    priv component_of: Vec<u32>
+    priv call_of: Vec<u32>
+    priv available: u32
+}
+
+priv struct Inliner { priv names: Vec<u32>, priv bodies: Vec<u32>, priv open: Vec<u32> }
+
+/// Compile a library from `library.toSpec()` or `library.toJSONSchema()` JSON.
+pub fn Library.from_json(json: [u8]) -> Library fails { BadJson } {
+    let a = arena_new()
+    intern_builtins(mut a)
+    let spec = read_json(mut a, json)?
+    let inner = field(a, spec, "schema")
+    let schema = if inner != NONE && at(a, inner).tag == .Obj { inner } else { spec }
+    let l = Library {
+        mark: arena_mark(a), arena: move a, root: NONE, shapes: [Shape {}], shape_keys: [], params: [],
+        components: [], calls: [], component_of: [], call_of: [], available: 0
+    }
+    let root = field(l.arena, spec, "root")
+    if root != NONE && at(l.arena, root).tag == .Str { l.root = intern_text(mut l.arena, root) }
+    add_builtin_calls(mut l)
+
+    let defs = object_or_empty(l.arena, field(l.arena, schema, "$$defs"))
+    let functions = object_or_empty(l.arena, field(l.arena, schema, "functions"))
+    let actions = object_or_empty(l.arena, field(l.arena, schema, "actions"))
+    let listed = field(l.arena, schema, "properties")
+    let data = Inliner { names: [], bodies: [], open: [] }
+    let n = at(l.arena, defs)
+    for i in 0..n.n.to_u64() {
+        let key = kid(l.arena, n.w + i * 2)
+        if !is_component(l.arena, listed, actions, key) && !is_untagged(text_of(l.arena, key)) {
+            data.names.push(key)
+            data.bodies.push(kid(l.arena, n.w + i * 2 + 1))
+        }
+    }
+    // Names first: a slot's shape depends on which names are components.
+    for i in 0..n.n.to_u64() {
+        let key = kid(l.arena, n.w + i * 2)
+        if is_component(l.arena, listed, actions, key) {
+            let name = intern_text(mut l.arena, key)
+            l.components.push(Component { name, params: Range { from: 0, to: 0 }, signature: 0 })
+            let index = l.components.len().to_u32()
+            set_at(mut l.component_of, name, index)
+        }
+    }
+    let next: u64 = 0
+    for i in 0..n.n.to_u64() {
+        let key = kid(l.arena, n.w + i * 2)
+        if !is_component(l.arena, listed, actions, key) { continue }
+        let body = kid(l.arena, n.w + i * 2 + 1)
+        let params = add_params(mut l, body, mut data)
+        let signature = params_signature(mut l, key, params)
+        l.components[next] = Component { name: l.components[next].name, params, signature }
+        next += 1
+    }
+    let from = l.arena.text.len()
+    for i in 0..l.components.len() {
+        if i > 0 { l.arena.text.push_str(", ") }
+        push_text(mut l.arena, name_text(l.arena, l.components[i].name))
+    }
+    l.available = end_text(mut l.arena, from)
+    add_library_calls(mut l, functions, false, mut data)
+    add_library_calls(mut l, actions, true, mut data)
+    l.mark = arena_mark(l.arena)
+    l
+}
+
+/// The same library entry by `root` name, for JSON that does not carry one.
+pub fn Library.with_root(move l: Library, root: str) -> Library {
+    l.root = intern(mut l.arena, root)
+    l.mark = arena_mark(l.arena)
+    l
+}
+
+priv fn set_at(mut v: Vec<u32>, i: u32, x: u32) {
+    while v.len() <= i.to_u64() { v.push(0) }
+    v[i.to_u64()] = x
+}
+
+@inline
+priv fn get_at(v: Vec<u32>, i: u32) -> u32 { if i.to_u64() < v.len() { v[i.to_u64()] } else { 0 } }
+
+priv fn push_text(mut a: Arena, id: u32) {
+    let n = at(a, id)
+    let end = a.text.len()
+    let len = n.n.to_u64()
+    a.text.resize(end + len, 0)
+    a.text.copy_within(end, n.w, len)
+}
+
+priv fn intern_text(mut a: Arena, id: u32) -> u32 {
+    let s = text_of(a, id).to_vec()
+    intern(mut a, s)
+}
+
+priv fn object_or_empty(a: Arena, id: u32) -> u32 { if id != NONE && at(a, id).tag == .Obj { id } else { NULL } }
+
+priv fn is_component(a: Arena, listed: u32, actions: u32, key: u32) -> bool {
+    if listed != NONE { return field_id(a, listed, key) != NONE }
+    let s = text_of(a, key)
+    !(same_bytes(s, "ActionExpression") || same_bytes(s, "OpenUrl") || same_bytes(s, "ToAssistant")
+        || field_id(a, actions, key) != NONE)
+}
+
+priv fn is_untagged(s: [u8]) -> bool {
+    if s.len < 9 || !same_bytes(s[0..8], "__schema") { return false }
+    for c in s[8..] { if !is_digit(c) { return false } }
+    true
+}
+
+priv fn add_builtin_calls(mut l: Library) {
+    for i in 0..NAME_QUERY.to_u64() {
+        let from = l.params.len()
+        for key in BUILTIN_PARAMS[i].split(" ") {
+            let id = add_text(mut l.arena, key)
+            l.params.push(Param { key: id, shape: 0, fallback: UNDEFINED, required: false })
+        }
+        l.calls.push(CallDef {
+            action: i >= NAME_RUN.to_u64(), params: Range { from, to: l.params.len() }, signature: 0
+        })
+        l.call_of.push(i.to_u32() + 1)
+    }
+}
+
+priv fn add_library_calls(mut l: Library, list: u32, action: bool, mut data: Inliner) {
+    let n = at(l.arena, list)
+    for i in 0..n.n.to_u64() {
+        let key = kid(l.arena, n.w + i * 2)
+        let body = kid(l.arena, n.w + i * 2 + 1)
+        let schema = field(l.arena, body, "params")
+        let params = add_params(mut l, schema, mut data)
+        let signature = params_signature(mut l, key, params)
+        let name = intern_text(mut l.arena, key)
+        if builtin_index(name) != NONE { continue }
+        l.calls.push(CallDef { action, params, signature })
+        let index = l.calls.len().to_u32()
+        set_at(mut l.call_of, name, index)
+    }
+}
+
+priv fn add_params(mut l: Library, schema: u32, mut data: Inliner) -> Range {
+    if schema == NONE { return Range { from: l.params.len(), to: l.params.len() } }
+    let props = at(l.arena, object_or_empty(l.arena, field(l.arena, schema, "properties")))
+    let required = field(l.arena, schema, "required")
+    let ready: Vec<Param> = []
+    for i in 0..props.n.to_u64() {
+        let key = kid(l.arena, props.w + i * 2)
+        let inlined = inline_refs(mut l.arena, kid(l.arena, props.w + i * 2 + 1), mut data)
+        let shape = add_shape(mut l, inlined)
+        ready.push(Param {
+            key, shape, fallback: l.shapes[shape.to_u64()].fallback, required: list_has(l.arena, required, key)
+        })
+    }
+    let from = l.params.len()
+    for p in ready { l.params.push(p) }
+    Range { from, to: l.params.len() }
+}
+
+priv fn list_has(a: Arena, list: u32, key: u32) -> bool {
+    if list == NONE || at(a, list).tag != .Arr { return false }
+    let n = at(a, list)
+    for i in 0..n.n.to_u64() {
+        let item = kid(a, n.w + i)
+        if at(a, item).tag == .Str && same_text(a, item, key) { return true }
+    }
+    false
+}
+
+/// Replace `$$ref`s to data shapes by their bodies, plus the keys written beside the `$$ref`. A
+/// shape that contains itself stays a `$$ref` inside its own body, so this ends.
+priv fn inline_refs(mut a: Arena, id: u32, mut data: Inliner) -> u32 {
+    let n = at(a, id)
+    if n.tag != .Arr && n.tag != .Obj { return id }
+    let ref = if n.tag == .Obj { field(a, id, "$$ref") } else { NONE }
+    if ref != NONE && at(a, ref).tag == .Str {
+        let index = data_index(a, data, ref)
+        if index == NONE || data.open.contains(index) { return id }
+        data.open.push(index)
+        let body = inline_refs(mut a, data.bodies[index.to_u64()], mut data)
+        data.open.truncate(data.open.len() - 1)
+        let base = a.stack.len()
+        let b = at(a, body)
+        if b.tag == .Obj { for i in 0..b.n.to_u64() * 2 { a.stack.push(a.kids[b.w + i]) } }
+        for i in 0..n.n.to_u64() {
+            if same_bytes(text_of(a, kid(a, n.w + i * 2)), "$$ref") { continue }
+            a.stack.push(a.kids[n.w + i * 2])
+            a.stack.push(a.kids[n.w + i * 2 + 1])
+        }
+        return end_obj(mut a, base)
+    }
+    let base = a.stack.len()
+    let width: u64 = if n.tag == .Obj { 2 } else { 1 }
+    for i in 0..n.n.to_u64() * width {
+        let child = kid(a, n.w + i)
+        let next = if width == 2 && i % 2 == 0 { child } else { inline_refs(mut a, child, mut data) }
+        a.stack.push(next)
+    }
+    if width == 2 { end_obj(mut a, base) } else { end_arr(mut a, base) }
+}
+
+priv fn data_index(a: Arena, data: Inliner, ref: u32) -> u32 {
+    let s = text_of(a, ref)
+    let prefix = "#/$$defs/"
+    if s.len < prefix.len() || !same_bytes(s[0..prefix.len()], prefix) { return NONE }
+    for i in 0..data.names.len() {
+        if same_bytes(text_of(a, data.names[i]), s[prefix.len()..]) { return i.to_u32() }
+    }
+    NONE
+}
+
+priv fn ref_name(mut a: Arena, schema: u32) -> u32 {
+    let ref = field(a, schema, "$$ref")
+    if ref == NONE || at(a, ref).tag != .Str { return NONE }
+    let n = at(a, ref)
+    let s = text_of(a, ref)
+    let i = s.len
+    while i > 0 && s[i - 1] != '/' { i -= 1 }
+    add(mut a, .Str, 0, n.n - i.to_u32(), n.w + i)
+}
+
+priv fn add_shape(mut l: Library, schema: u32) -> u32 {
+    if schema == NONE || at(l.arena, schema).tag != .Obj { return 0 }
+    let s = Shape {}
+    let fallback = field(l.arena, schema, "default")
+    if fallback != NONE { s.fallback = fallback }
+    s.nullable = allows_null(l.arena, schema)
+    let type_id = field(l.arena, schema, "type")
+    if type_id != NONE && at(l.arena, type_id).tag == .Str { s.type_name = type_id }
+    let choices = field(l.arena, schema, "enum")
+    let constant = field(l.arena, schema, "const")
+    if choices != NONE && at(l.arena, choices).tag == .Arr { s.choices = choices }
+    else if constant != NONE {
+        l.arena.stack.push(constant)
+        let base = l.arena.stack.len() - 1
+        s.choices = end_arr(mut l.arena, base)
+    }
+    s.literal = s.choices != 0
+    if s.type_name != 0 && !s.literal {
+        let t = text_of(l.arena, s.type_name)
+        s.scalar = if same_bytes(t, "string") { .Text }
+            else if same_bytes(t, "number") || same_bytes(t, "integer") { .Number }
+            else if same_bytes(t, "boolean") { .Flag }
+            else { .None }
+    }
+    s.hint = type_hint(mut l.arena, schema, s)
+    if s.literal { s.expected = choices_text(mut l.arena, s.choices, "one of [", ", ", "]") }
+    else if s.scalar == .Number { s.expected = add_text(mut l.arena, "number") }
+    else { s.expected = s.type_name }
+
+    if field(l.arena, schema, "$$ref") != NONE || field(l.arena, schema, "anyOf") != NONE
+        || field(l.arena, schema, "oneOf") != NONE || field(l.arena, schema, "allOf") != NONE {
+        s.kind = .Slot
+        s.expected = slot_names(mut l, schema)
+    } else if s.type_name != 0 && same_bytes(text_of(l.arena, s.type_name), "object") {
+        s.kind = .Object
+        let props = field(l.arena, schema, "properties")
+        let extra = field(l.arena, schema, "additionalProperties")
+        let keys: Vec<ShapeKey> = []
+        let p = at(l.arena, object_or_empty(l.arena, props))
+        let required = field(l.arena, schema, "required")
+        for i in 0..p.n.to_u64() {
+            let key = kid(l.arena, p.w + i * 2)
+            let shape = add_shape(mut l, kid(l.arena, p.w + i * 2 + 1))
+            keys.push(ShapeKey { key, shape, required: list_has(l.arena, required, key) })
+        }
+        s.props = Range { from: l.shape_keys.len(), to: l.shape_keys.len() + keys.len() }
+        for k in keys { l.shape_keys.push(k) }
+        let needs: Vec<ShapeKey> = []
+        if required != NONE && at(l.arena, required).tag == .Arr {
+            let r = at(l.arena, required)
+            for i in 0..r.n.to_u64() {
+                let key = kid(l.arena, r.w + i)
+                if at(l.arena, key).tag != .Str { continue }
+                let shape = NONE
+                for k in keys { if same_text(l.arena, k.key, key) { shape = k.shape } }
+                if shape == NONE { shape = add_shape(mut l, extra) }
+                needs.push(ShapeKey { key, shape, required: true })
+            }
+        }
+        s.required = Range { from: l.shape_keys.len(), to: l.shape_keys.len() + needs.len() }
+        for k in needs { l.shape_keys.push(k) }
+    } else if s.type_name != 0 && same_bytes(text_of(l.arena, s.type_name), "array") {
+        s.kind = .Array
+        s.items = add_shape(mut l, field(l.arena, schema, "items"))
+    } else {
+        s.kind = .Leaf
+    }
+    let index = l.shapes.len().to_u32()
+    l.shapes.push(s)
+    index
+}
+
+priv fn slot_names(mut l: Library, schema: u32) -> u32 {
+    let any = field(l.arena, schema, "anyOf")
+    let options = if any != NONE { any } else { field(l.arena, schema, "oneOf") }
+    let names: Vec<u32> = []
+    if options == NONE { names.push(ref_name(mut l.arena, schema)) }
+    else {
+        let n = at(l.arena, options)
+        if n.tag != .Arr { return 0 }
+        for i in 0..n.n.to_u64() { names.push(ref_name(mut l.arena, kid(l.arena, n.w + i))) }
+    }
+    for name in names {
+        if name == NONE { return 0 }
+        if get_at(l.component_of, intern_text(mut l.arena, name)) == 0 { return 0 }
+    }
+    if names.is_empty() { return 0 }
+    let from = l.arena.text.len()
+    for i in 0..names.len() {
+        if i > 0 { l.arena.text.push_str(" | ") }
+        push_text(mut l.arena, names[i])
+    }
+    end_text(mut l.arena, from)
+}
+
+priv fn allows_null(a: Arena, schema: u32) -> bool {
+    if schema == NONE || at(a, schema).tag != .Obj { return false }
+    let kind = field(a, schema, "type")
+    if kind != NONE {
+        let k = at(a, kind)
+        if k.tag == .Str && same_bytes(text_of(a, kind), "null") { return true }
+        if k.tag == .Arr {
+            for i in 0..k.n.to_u64() {
+                let item = kid(a, k.w + i)
+                if at(a, item).tag == .Str && same_bytes(text_of(a, item), "null") { return true }
+            }
+        }
+    }
+    if field(a, schema, "const") == NULL { return true }
+    let choices = field(a, schema, "enum")
+    if choices != NONE && at(a, choices).tag == .Arr {
+        let c = at(a, choices)
+        for i in 0..c.n.to_u64() { if kid(a, c.w + i) == NULL { return true } }
+    }
+    let any = field(a, schema, "anyOf")
+    let options = if any != NONE && any != NULL { any } else { field(a, schema, "oneOf") }
+    if options == NONE || at(a, options).tag != .Arr { return false }
+    let o = at(a, options)
+    for i in 0..o.n.to_u64() { if allows_null(a, kid(a, o.w + i)) { return true } }
+    false
+}
+
+priv fn type_hint(mut a: Arena, schema: u32, s: Shape) -> u32 {
+    let ref = ref_name(mut a, schema)
+    if ref != NONE && at(a, ref).n > 0 { return ref }
+    if s.literal { return choices_text(mut a, s.choices, "", "|", "") }
+    if s.scalar == .Number { return add_text(mut a, "number") }
+    s.type_name
+}
+
+priv fn choices_text(mut a: Arena, choices: u32, open: str, between: str, close: str) -> u32 {
+    let out = std.bytes.Bytes.new()
+    out.push_str(open)
+    let n = at(a, choices)
+    for i in 0..n.n.to_u64() {
+        if i > 0 { out.push_str(between) }
+        write_plain(mut out, a, kid(a, n.w + i))
+    }
+    out.push_str(close)
+    add_text(mut a, out)
+}
+
+priv fn params_signature(mut l: Library, name: u32, params: Range) -> u32 {
+    let from = l.arena.text.len()
+    push_text(mut l.arena, name)
+    l.arena.text.push_byte('(')
+    for i in params.from..params.to {
+        let p = l.params[i]
+        if i > params.from { l.arena.text.push_str(", ") }
+        push_text(mut l.arena, p.key)
+        if p.required { l.arena.text.push_byte('*') }
+        let hint = l.shapes[p.shape.to_u64()].hint
+        if hint != 0 {
+            l.arena.text.push_str(": ")
+            push_text(mut l.arena, hint)
+        }
+    }
+    l.arena.text.push_byte(')')
+    end_text(mut l.arena, from)
+}

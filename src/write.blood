@@ -1,0 +1,180 @@
+/// Values as JSON, in the shape lang-core's `ParseResult` serializes to.
+namespace openui
+
+priv fn write_plain(mut out: std.bytes.Bytes, a: Arena, id: u32) {
+    let n = at(a, id)
+    match n.tag {
+        .Undefined | .Null => out.push_str("null")
+        .Bool => out.push_str(if n.w == 1 { "true" } else { "false" })
+        .Num => push_json_number(mut out, num_of(n))
+        .Str => push_quoted(mut out, text_of(a, id))
+        .Arr => {
+            out.push_byte('[')
+            for i in 0..n.n.to_u64() {
+                if i > 0 { out.push_byte(',') }
+                write_plain(mut out, a, kid(a, n.w + i))
+            }
+            out.push_byte(']')
+        }
+        .Obj => write_object(mut out, a, n)
+        .Element => {
+            let e = a.elements[n.w]
+            out.push_str("{\"type\":\"element\",\"typeName\":")
+            push_quoted(mut out, text_of(a, name_text(a, e.kind)))
+            out.push_str(",\"props\":")
+            write_object(mut out, a, at(a, e.props))
+            out.push_str(if a.partial { ",\"partial\":true" } else { ",\"partial\":false" })
+            out.push_str(if e.dynamic { ",\"hasDynamicProps\":true" } else { ",\"hasDynamicProps\":false" })
+            write_origin(mut out, a, e.origin)
+            if e.statement != NONE {
+                out.push_str(",\"statementId\":")
+                push_quoted(mut out, text_of(a, name_text(a, e.statement)))
+            }
+            out.push_byte('}')
+        }
+        .Binding => {
+            out.push_str("{\"__reactive\":\"assign\",\"target\":")
+            push_quoted(mut out, text_of(a, name_text(a, n.n)))
+            out.push_str(",\"expr\":")
+            write_expr(mut out, a, n.w.to_u32())
+            out.push_byte('}')
+        }
+        _ => write_expr(mut out, a, id)
+    }
+}
+
+priv fn write_object(mut out: std.bytes.Bytes, a: Arena, n: Node) {
+    out.push_byte('{')
+    let first = true
+    for i in 0..n.n.to_u64() {
+        let value = kid(a, n.w + i * 2 + 1)
+        if value == UNDEFINED { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        push_quoted(mut out, text_of(a, kid(a, n.w + i * 2)))
+        out.push_byte(':')
+        write_plain(mut out, a, value)
+    }
+    out.push_byte('}')
+}
+
+priv fn write_origin(mut out: std.bytes.Bytes, a: Arena, o: Origin) {
+    if o.statement == NONE { return }
+    out.push_str(",\"componentId\":\"")
+    out.push_bytes(text_of(a, name_text(a, o.statement)))
+    if o.nth != NONE { out.push_byte('.'); out.push_u64(o.nth.to_u64()) }
+    out.push_byte('"')
+}
+
+priv fn write_list(mut out: std.bytes.Bytes, a: Arena, n: Node) {
+    out.push_byte('[')
+    for i in 0..n.n.to_u64() {
+        if i > 0 { out.push_byte(',') }
+        write_expr(mut out, a, kid(a, n.w + i))
+    }
+    out.push_byte(']')
+}
+
+priv fn write_named(mut out: std.bytes.Bytes, a: Arena, label: str, name: u32) {
+    out.push_str("{\"k\":\"")
+    out.push_str(label)
+    out.push_str("\",\"n\":")
+    push_quoted(mut out, text_of(a, name_text(a, name)))
+}
+
+priv fn write_expr(mut out: std.bytes.Bytes, a: Arena, id: u32) {
+    let n = at(a, id)
+    match n.tag {
+        .NullExpr | .Null | .Undefined => { out.push_str("{\"k\":\"Null\"}"); return }
+        .Str => { out.push_str("{\"k\":\"Str\",\"v\":"); push_quoted(mut out, text_of(a, id)) }
+        .Num => { out.push_str("{\"k\":\"Num\",\"v\":"); push_json_number(mut out, num_of(n)) }
+        .Bool => out.push_str(if n.w == 1 { "{\"k\":\"Bool\",\"v\":true" } else { "{\"k\":\"Bool\",\"v\":false" })
+        .Arr => { out.push_str("{\"k\":\"Arr\",\"els\":"); write_list(mut out, a, n) }
+        .Obj => {
+            out.push_str("{\"k\":\"Obj\",\"entries\":[")
+            for i in 0..n.n.to_u64() {
+                out.push_str(if i > 0 { ",[" } else { "[" })
+                push_quoted(mut out, text_of(a, kid(a, n.w + i * 2)))
+                out.push_byte(',')
+                write_expr(mut out, a, kid(a, n.w + i * 2 + 1))
+                out.push_byte(']')
+            }
+            out.push_byte(']')
+        }
+        .Ref => write_named(mut out, a, "Ref", n.n)
+        .Hole => write_named(mut out, a, "Ph", n.n)
+        .State => write_named(mut out, a, "StateRef", n.n)
+        .Source => {
+            write_named(mut out, a, "RuntimeRef", n.n)
+            out.push_str(if n.op == 1 { ",\"refType\":\"mutation\"" } else { ",\"refType\":\"query\"" })
+        }
+        .Binary => {
+            write_op(mut out, "BinOp", n.op)
+            out.push_str(",\"left\":")
+            write_expr(mut out, a, n.n)
+            out.push_str(",\"right\":")
+            write_expr(mut out, a, n.w.to_u32())
+        }
+        .Unary => {
+            write_op(mut out, "UnaryOp", n.op)
+            out.push_str(",\"operand\":")
+            write_expr(mut out, a, n.w.to_u32())
+        }
+        .Cond => {
+            out.push_str("{\"k\":\"Ternary\",\"cond\":")
+            write_expr(mut out, a, kid(a, n.w))
+            out.push_str(",\"then\":")
+            write_expr(mut out, a, kid(a, n.w + 1))
+            out.push_str(",\"else\":")
+            write_expr(mut out, a, kid(a, n.w + 2))
+        }
+        .Member => {
+            out.push_str("{\"k\":\"Member\",\"obj\":")
+            write_expr(mut out, a, n.n)
+            out.push_str(",\"field\":")
+            push_quoted(mut out, text_of(a, n.w.to_u32()))
+        }
+        .Index => {
+            out.push_str("{\"k\":\"Index\",\"obj\":")
+            write_expr(mut out, a, n.n)
+            out.push_str(",\"index\":")
+            write_expr(mut out, a, n.w.to_u32())
+        }
+        .Assign => {
+            out.push_str("{\"k\":\"Assign\",\"target\":")
+            push_quoted(mut out, text_of(a, name_text(a, n.n)))
+            out.push_str(",\"value\":")
+            write_expr(mut out, a, n.w.to_u32())
+        }
+        .Call => {
+            let c = call_of(a, n)
+            out.push_str("{\"k\":\"Comp\",\"name\":")
+            push_quoted(mut out, text_of(a, name_text(a, c.name)))
+            out.push_str(",\"args\":")
+            write_list(mut out, a, at(a, c.args))
+            if c.named != 0 {
+                out.push_str(",\"mappedProps\":{")
+                let m = at(a, c.named)
+                for i in 0..m.n.to_u64() {
+                    if i > 0 { out.push_byte(',') }
+                    push_quoted(mut out, text_of(a, kid(a, m.w + i * 2)))
+                    out.push_byte(':')
+                    write_expr(mut out, a, kid(a, m.w + i * 2 + 1))
+                }
+                out.push_byte('}')
+            }
+            if c.custom { out.push_str(",\"fn\":true") }
+            write_origin(mut out, a, c.origin)
+        }
+        .Element | .Binding => { write_plain(mut out, a, id); return }
+    }
+    out.push_byte('}')
+}
+
+priv fn write_op(mut out: std.bytes.Bytes, label: str, op: u8) {
+    out.push_str("{\"k\":\"")
+    out.push_str(label)
+    out.push_str("\",\"op\":\"")
+    out.push_str(OP_TEXT[op.to_u64()])
+    out.push_byte('"')
+}

@@ -1,0 +1,52 @@
+/// Names with a fixed meaning. They are interned first, in this order, in every arena, so a name's
+/// number says which one it is.
+namespace openui
+
+priv const BUILTIN_NAMES: [str; 22] = [
+    "Count", "First", "Last", "Sum", "Avg", "Min", "Max", "Sort", "Filter", "Round", "Abs", "Floor",
+    "Ceil", "Each", "Run", "ToAssistant", "OpenUrl", "Set", "Reset", "Action", "Query", "Mutation",
+]
+priv const NAME_COUNT: u32 = 0
+priv const NAME_FIRST: u32 = 1
+priv const NAME_LAST: u32 = 2
+priv const NAME_SUM: u32 = 3
+priv const NAME_AVG: u32 = 4
+priv const NAME_MIN: u32 = 5
+priv const NAME_MAX: u32 = 6
+priv const NAME_SORT: u32 = 7
+priv const NAME_FILTER: u32 = 8
+priv const NAME_ROUND: u32 = 9
+priv const NAME_ABS: u32 = 10
+priv const NAME_FLOOR: u32 = 11
+priv const NAME_CEIL: u32 = 12
+priv const NAME_EACH: u32 = 13
+priv const NAME_RUN: u32 = 14
+priv const NAME_TO_ASSISTANT: u32 = 15
+priv const NAME_OPEN_URL: u32 = 16
+priv const NAME_SET: u32 = 17
+priv const NAME_RESET: u32 = 18
+priv const NAME_ACTION: u32 = 19
+priv const NAME_QUERY: u32 = 20
+priv const NAME_MUTATION: u32 = 21
+priv const NAME_ROOT: u32 = 22
+priv const BUILTIN_PARAMS: [str; 22] = [
+    "array", "array", "array", "numbers", "numbers", "numbers", "numbers", "array field direction",
+    "array field operator value", "number decimals", "number", "number", "number",
+    "array varName template", "ref", "message context", "url", "variable value", "variable", "steps", "", "",
+]
+
+@inline
+priv fn builtin_index(name: u32) -> u32 { if name < NAME_QUERY { name } else { NONE } }
+
+@inline
+priv fn is_reserved(name: u32) -> bool { name == NAME_QUERY || name == NAME_MUTATION }
+
+@inline
+priv fn is_lazy(name: u32) -> bool {
+    name == NAME_EACH || name == NAME_RUN || name == NAME_SET || name == NAME_RESET || name == NAME_ACTION
+}
+
+priv fn intern_builtins(mut a: Arena) {
+    for name in BUILTIN_NAMES { let _ = intern(mut a, name) }
+    let _ = intern(mut a, "root")
+}

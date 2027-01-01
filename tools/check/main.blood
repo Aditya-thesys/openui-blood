@@ -1,0 +1,66 @@
+/// The Blood side of compare.mjs (no arguments) and bench.mjs (`library.json page.oui milliseconds`).
+namespace check
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow, openui.BadJson } {
+    let args = std.os.args()
+    let out = std.bytes.Bytes.new()
+    if args.len() == 3 {
+        let ui = openui.Parser.new(openui.Library.from_json(std.sys.Fs.read(args[0])?)?)
+        bench(mut ui, std.sys.Fs.read(args[1])?, std.num.parse_u64(args[2])? * 1_000_000, mut out)
+    } else {
+        // Requests of little-endian words: streamed?, number of texts, then the library and the texts,
+        // each with its length first. Answers one line of JSON per request.
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let r = std.bytes.Reader.new(input)
+        while r.u32_le() is .Some(streamed) {
+            let count = r.u32_le() ?? 0
+            let ui = openui.Parser.new(openui.Library.from_json(text(mut r))?)
+            for i in 0..count {
+                if i > 0 { out.push_byte(',') }
+                if streamed == 1 { ui.push(text(mut r)) } else { ui.parse(text(mut r)) }
+                if i == 0 { out.push_byte('[') }
+                ui.write_json(mut out)
+            }
+            if streamed == 1 { ui.finish(); out.push_byte(','); ui.write_json(mut out) }
+            out.push_str("]\n")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn text(mut r: std.bytes.Reader) -> [u8] { r.take((r.u32_le() ?? 0).to_u64()) ?? [] }
+
+/// Median nanoseconds of a whole parse and of a stream in 16-byte chunks, and allocations made.
+fn bench(mut ui: openui.Parser, source: Vec<u8>, budget: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for streamed in [false, true] {
+        for _ in 0..20 { run(mut ui, source, streamed) }
+        let samples: Vec<u64> = Vec.with_capacity(1_000_000)
+        let allocations = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        while samples.is_empty() || (std.perf.now_ns() - start < budget && samples.len() < 1_000_000) {
+            let t = std.perf.now_ns()
+            run(mut ui, source, streamed)
+            samples.push(std.perf.now_ns() - t)
+        }
+        allocations = std.perf.heap_allocs() - allocations
+        samples.sort_u64()
+        out.push_u64(samples[samples.len() / 2])
+        out.push_byte(',')
+        out.push_u64(allocations)
+        out.push_byte(if streamed { ']' } else { ',' })
+    }
+}
+
+@inline(never)
+fn run(mut ui: openui.Parser, source: Vec<u8>, streamed: bool) {
+    if !streamed { ui.parse(source); return }
+    ui.reset()
+    let i: u64 = 0
+    while i < source.len() {
+        let end = std.num.min(i + 16, source.len())
+        ui.push(source.view_range(i, end))
+        i = end
+    }
+    ui.finish()
+}

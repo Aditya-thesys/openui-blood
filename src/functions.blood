@@ -1,0 +1,136 @@
+/// The built-in functions: `@Count`, `@Sum`, `@Sort` and the rest.
+namespace openui
+
+priv fn run_builtin(mut a: Arena, name: u32, v: [u32; 4]) -> u32 {
+    let list = at(a, v[0])
+    let is_list = list.tag == .Arr
+    let n = list.n.to_u64()
+    match name {
+        NAME_COUNT => add_num(mut a, if is_list { n.to_f64() } else { 0.0 })
+        NAME_FIRST => if is_list && n > 0 { non_null(kid(a, list.w)) } else { NULL }
+        NAME_LAST => if is_list && n > 0 { non_null(kid(a, list.w + n - 1)) } else { NULL }
+        NAME_SUM | NAME_AVG => {
+            let sum = 0.0
+            if is_list { for i in 0..n { sum += to_num(a, kid(a, list.w + i)) } }
+            add_num(mut a, if name == NAME_AVG && is_list && n > 0 { sum / n.to_f64() } else { sum })
+        }
+        NAME_MIN | NAME_MAX => {
+            if !is_list || n == 0 { return add_num(mut a, 0.0) }
+            let best = to_num(a, kid(a, list.w))
+            for i in 1..n {
+                let x = to_num(a, kid(a, list.w + i))
+                if best.is_nan() || x.is_nan() { best = std.f64.NAN }
+                else if name == NAME_MIN && x < best { best = x }
+                else if name == NAME_MAX && x > best { best = x }
+            }
+            add_num(mut a, best)
+        }
+        NAME_SORT => if is_list { sort(mut a, list, v) } else { v[0] }
+        NAME_FILTER => filter(mut a, list, v)
+        NAME_ROUND => {
+            let digits = if is_nullish(v[1]) { 0.0 } else { to_num(a, v[1]) }
+            each_number(mut a, v[0], name, std.f64.pow(10.0, digits))
+        }
+        _ => each_number(mut a, v[0], name, 1.0)
+    }
+}
+
+priv fn each_number(mut a: Arena, id: u32, name: u32, factor: f64) -> u32 {
+    let n = at(a, id)
+    if n.tag == .Arr {
+        let base = a.stack.len()
+        for i in 0..n.n.to_u64() {
+            let v = each_number(mut a, kid(a, n.w + i), name, factor)
+            a.stack.push(v)
+        }
+        return end_arr(mut a, base)
+    }
+    let x = to_num(a, id)
+    let y = match name {
+        NAME_ABS => x.abs()
+        NAME_FLOOR => x.floor()
+        NAME_CEIL => x.ceil()
+        _ => {
+            // Halves round up, as in Math.round.
+            let scaled = x * factor
+            let low = scaled.floor()
+            (if scaled - low >= 0.5 { low + 1.0 } else { low }) / factor
+        }
+    }
+    add_num(mut a, y)
+}
+
+priv fn at_path(mut a: Arena, item: u32, path: u32) -> u32 {
+    let p = at(a, path)
+    if is_nullish(item) { return UNDEFINED }
+    let v = item
+    let from = p.w
+    let end = p.w + p.n.to_u64()
+    let i = from
+    while i <= end {
+        if i == end || a.text.byte(i) == '.' {
+            if is_nullish(v) { return UNDEFINED }
+            let key = add(mut a, .Str, 0, (i - from).to_u32(), from)
+            v = property(mut a, v, key)
+            from = i + 1
+        }
+        i += 1
+    }
+    v
+}
+
+@derive(Copy)
+priv struct SortKey { priv item: u32, priv text: u32, priv number: f64, priv numeric: bool }
+
+priv fn sort(mut a: Arena, list: Node, v: [u32; 4]) -> u32 {
+    let path = if is_nullish(v[1]) { EMPTY_TEXT } else { as_string(mut a, v[1]) }
+    let descending = !is_nullish(v[2]) && { let d = as_string(mut a, v[2]); same_bytes(text_of(a, d), "desc") }
+    let keys: Vec<SortKey> = []
+    for i in 0..list.n.to_u64() {
+        let item = kid(a, list.w + i)
+        let value = if at(a, path).n > 0 { at_path(mut a, item, path) } else { item }
+        let n = at(a, value)
+        let numeric = n.tag == .Num || (n.tag == .Str && n.n > 0 && !parse_number(text_of(a, value)).is_nan())
+        let text = if is_nullish(value) { EMPTY_TEXT } else { as_string(mut a, value) }
+        keys.push(SortKey { item, text, number: to_num(a, value), numeric })
+    }
+    keys.sort_by { x, y =>
+        let order = if x.numeric && y.numeric {
+            if x.number < y.number { Ordering.Less } else if x.number > y.number { Ordering.Greater } else { Ordering.Equal }
+        } else { compare_text(text_of(a, x.text), text_of(a, y.text)) }
+        if !descending { order } else {
+            match order { .Less => Ordering.Greater, .Greater => Ordering.Less, .Equal => Ordering.Equal }
+        }
+    }
+    let base = a.stack.len()
+    for k in keys { a.stack.push(k.item) }
+    end_arr(mut a, base)
+}
+
+priv fn filter(mut a: Arena, list: Node, v: [u32; 4]) -> u32 {
+    let base = a.stack.len()
+    if list.tag != .Arr { return end_arr(mut a, base) }
+    let path = if is_nullish(v[1]) { EMPTY_TEXT } else { as_string(mut a, v[1]) }
+    let op = if is_nullish(v[2]) { add_text(mut a, "==") } else { as_string(mut a, v[2]) }
+    let wanted = to_num(a, v[3])
+    let part = if is_nullish(v[3]) { EMPTY_TEXT } else { as_string(mut a, v[3]) }
+    for i in 0..list.n.to_u64() {
+        let item = kid(a, list.w + i)
+        let x = if at(a, path).n > 0 { at_path(mut a, item, path) } else { item }
+        let o = text_of(a, op)
+        let keep = if same_bytes(o, "==") { loose_equal(mut a, x, v[3]) }
+            else if same_bytes(o, "!=") { !loose_equal(mut a, x, v[3]) }
+            else if same_bytes(o, ">") { to_num(a, x) > wanted }
+            else if same_bytes(o, "<") { to_num(a, x) < wanted }
+            else if same_bytes(o, ">=") { to_num(a, x) >= wanted }
+            else if same_bytes(o, "<=") { to_num(a, x) <= wanted }
+            else if same_bytes(o, "contains") {
+                let s = if is_nullish(x) { EMPTY_TEXT } else { as_string(mut a, x) }
+                let hay = text_of(a, s)
+                let needle = text_of(a, part)
+                needle.len == 0 || hay.find(0, hay.len, needle) < hay.len
+            } else { false }
+        if keep { a.stack.push(item) }
+    }
+    end_arr(mut a, base)
+}

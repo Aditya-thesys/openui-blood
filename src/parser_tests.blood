@@ -1,0 +1,228 @@
+namespace openui
+
+const LIBRARY: str = r##"{"root":"Card","schema":{"properties":{"Card":{},"Title":{},"Button":{},"Chart":{}},"$defs":{
+  "Card":{"properties":{"children":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/Title"},{"$ref":"#/$defs/Button"},{"$ref":"#/$defs/Chart"},{"$ref":"#/$defs/Card"}]}}},"required":["children"]},
+  "Title":{"properties":{"text":{"type":"string"},"size":{"type":"string","enum":["s","m"],"default":"m"}},"required":["text"]},
+  "Button":{"properties":{"label":{"type":"string"},"action":{}},"required":["label"]},
+  "Chart":{"properties":{"labels":{"type":"array","items":{"type":"string"}},"values":{"type":"array","items":{"type":"number"}}},"required":["labels","values"]}}}}"##
+
+const PROGRAM: str = "root = Card([title, chart, go])\ntitle = Title(\"Revenue\", \"s\")\nchart = Chart(labels, values)\nlabels = [\"Jan\", \"Feb\", \"Mar\"]\nvalues = [1200, 1500.5, -3]\n$$n = 1\ngo = Button(\"More\", @Set($$n, $$n + 1))\n"
+
+priv fn ready() -> Parser { Parser.new(Library.from_json(LIBRARY) ?? Library.from_json("{}") ?? trap_library()) }
+priv fn trap_library() -> Library { assert false; ready().lib }
+
+priv fn json_of(mut p: Parser) -> str {
+    let out = std.bytes.Bytes.new()
+    p.write_json(mut out)
+    out.to_str() ?? "?"
+}
+
+test "a program becomes a tree of components" {
+    let p = ready()
+    p.parse(PROGRAM)
+    assert p.issue_count() == 0
+    let root = p.root() ?? Value.null()
+    assert p.component(root) == .Some("Card")
+    let children = p.get(root, "children") ?? Value.null()
+    assert p.len(children) == 3
+    let title = p.item(children, 0) ?? Value.null()
+    assert p.to_str(p.get(title, "text") ?? Value.null()) == .Some("Revenue")
+    let chart = p.item(children, 1) ?? Value.null()
+    let values = p.get(chart, "values") ?? Value.null()
+    assert p.as_f64(p.item(values, 1) ?? Value.null()) == .Some(1500.5)
+}
+
+test "every prefix of a stream has a result, and the end equals the whole parse" {
+    let whole = ready()
+    whole.parse(PROGRAM)
+    let want = json_of(mut whole)
+    for size in 1..20u64 {
+        let p = ready()
+        let i: u64 = 0
+        while i < PROGRAM.len() {
+            let end = std.num.min(i + size, PROGRAM.len())
+            p.push(PROGRAM[i..end])
+            i = end
+        }
+        p.finish()
+        assert json_of(mut p) == want
+    }
+}
+
+test "problems name the statement and the fix" {
+    let p = ready()
+    p.parse("root = Card([a, Missing()])\na = Title(5)")
+    assert p.issue_count() == 2
+    let .Some(e) = p.issue(0) else { assert false; return }
+    assert e.code == .TypeMismatch && e.path == "/text" && e.statement == .Some("a")
+    assert e.message == "field \"/text\" expects string but got number"
+    let .Some(second) = p.issue(1) else { assert false; return }
+    assert second.code == .UnknownComponent
+    assert p.len(p.get(p.root() ?? Value.null(), "children") ?? Value.null()) == 0
+}
+
+test "set continues a stream or starts over" {
+    let p = ready()
+    p.set("root = Card([])")
+    p.set("root = Card([])\nx = 1")
+    assert p.orphaned() == ["x"]
+    p.set("root = Card([])")
+    assert p.orphaned().is_empty()
+}
+
+test "a parser can be reused after any input" {
+    let p = ready()
+    p.parse(PROGRAM)
+    let want = json_of(mut p)
+    for junk in ["", "((((", "root = root", "a = b\nb = a\nroot = Card([a])", "```", "\"", "$$x = $$x", "x = {__proto__: 1}"] {
+        p.parse(junk)
+        p.push(junk)
+        p.finish()
+    }
+    p.parse(PROGRAM)
+    assert json_of(mut p) == want
+}
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    for _ in 0..n { out.push_str(s) }
+    out.to_str() ?? ""
+}
+
+test "hostile nesting is cut off, not a crash" {
+    let p = ready()
+    for open in ["(", "[", "{a:", "!", "-", "Card([", "@Each(", "1+", "a.", "a[", "1?", "$$x="] {
+        let source = "root = ${repeated(open, 60000)}"
+        p.parse(source)
+        assert p.root() is .None || p.issue_count() < 10
+    }
+    // A chain of references as long as the program.
+    let chain = std.bytes.Bytes.new()
+    chain.push_str("root = a0\n")
+    for i in 0..20000u64 { chain.push_str("a$i = Card([a${i + 1}])\n") }
+    p.parse(chain)
+    // Doubling references must not double the work.
+    let twice = std.bytes.Bytes.new()
+    twice.push_str("root = Card([b0])\n")
+    for i in 0..60u64 { twice.push_str("b$i = Card([b${i + 1}, b${i + 1}])\n") }
+    twice.push_str("b60 = Title($$t)")
+    p.parse(twice)
+    assert p.root() is .Some(_)
+}
+
+/// Trips when a warm parser allocates.
+@budget(max_heap_allocs: 0)
+priv fn parse_and_stream(mut p: Parser) {
+    p.parse(PROGRAM)
+    let s: [u8] = PROGRAM
+    let i: u64 = 0
+    while i < s.len {
+        let end = if i + 7 < s.len { i + 7 } else { s.len }
+        p.push(s[i..end])
+        i = end
+    }
+    p.finish()
+}
+
+test "a warm parser does not allocate" {
+    let p = ready()
+    for _ in 0..3 {
+        p.parse(PROGRAM)
+        for i in 0..PROGRAM.len() { p.push(PROGRAM[i..i + 1]) }
+        p.finish()
+    }
+    parse_and_stream(mut p)
+    assert p.issue_count() == 0
+}
+
+test "a chain streamed line by line is cut like a parsed one" {
+    let p = ready()
+    p.push("a0 = Card([Title(\"end\")])\n")
+    for i in 1..6000u64 { p.push("a$i = Card([a${i - 1}])\n") }
+    p.push("root = Card([a5999])\n")
+    p.finish()
+    assert json_of(mut p).len() > 0
+    // And the same when many statements use each other's results.
+    let source = std.bytes.Bytes.new()
+    source.push_str("root = Card([")
+    for i in 0..6000u64 { source.push_str(if i > 0 { ", a$i" } else { "a$i" }) }
+    source.push_str("])\na0 = Card([])\n")
+    for i in 1..6000u64 { source.push_str("a$i = Card([a${i - 1}])\n") }
+    p.parse(source)
+    assert p.root() is .Some(_)
+}
+
+test "shared lists and expressions do not double the work" {
+    for (item, last) in [("[X, X]", "[1]"), ("X + X", "$$n"), ("{a: X, b: X}", "1"), ("[X, X]", "[$$n]")] {
+        let source = std.bytes.Bytes.new()
+        source.push_str("root = Card([Button(\"b\", x0)])\n$$z = x0\nq = Query(\"t\", {}, q + q)\n")
+        for i in 0..50u64 { source.push_str("x$i = ${item.replace("X", "x${i + 1}")}\n") }
+        source.push_str("x50 = $last")
+        let p = ready()
+        p.parse(source)
+        assert p.root() is .Some(_)
+    }
+}
+
+test "wide objects keep their order and last values" {
+    let source = std.bytes.Bytes.new()
+    source.push_str("root = Card([Button(\"b\", {")
+    for i in 0..30000u64 { source.push_str("k${i % 20000}: $i, ") }
+    source.push_str("7: 1, 3: 2})])")
+    let p = ready()
+    p.parse(source)
+    let button = p.item(p.get(p.root() ?? Value.null(), "children") ?? Value.null(), 0) ?? Value.null()
+    let o = p.get(button, "action") ?? Value.null()
+    assert p.len(o) == 20002
+    assert p.key_at(o, 0) == .Some("3") && p.key_at(o, 1) == .Some("7") && p.key_at(o, 2) == .Some("k0")
+    assert p.as_f64(p.get(o, "k5") ?? Value.null()) == .Some(20005.0)
+}
+
+test "an old value reads as null" {
+    let p = ready()
+    p.parse(PROGRAM)
+    let old = p.root() ?? Value.null()
+    p.parse("")
+    assert p.kind(old) == .Null && p.component(old) is .None && p.get(old, "children") is .None
+    let other = ready()
+    other.parse(PROGRAM)
+    assert p.len(other.root() ?? Value.null()) == 0
+    assert p.issue(99) is .None
+}
+
+test "redefining a name over and over does not pile up memory" {
+    let p = ready()
+    for i in 0..300u64 { p.push("s$i = Card([Title(\"t$i\"), Title(\"u$i\")])\n") }
+    let nodes = p.lib.arena.nodes.len()
+    for i in 0..400u64 { p.push("s0 = Title(\"v$i\")\n") }
+    assert p.lib.arena.nodes.len() < nodes * 4 + 10000
+}
+
+test "fenced text streams to the same result, however it is cut" {
+    for text in ["Sure!\n```openui\n$PROGRAM```\nDone \"quoted", "```openui-js\nx = 1\n```\n```\n$PROGRAM\n```", "  ```root = Card([])\n``` ```\n", "a \"b\n```\nroot = Card([Title(\"x\n```\ny\")]) // c\n```\n# z"] {
+        let whole = ready()
+        whole.parse(text)
+        let want = json_of(mut whole)
+        let s: [u8] = text
+        for size in 1..9u64 {
+            let p = ready()
+            let i: u64 = 0
+            while i < s.len {
+                let end = std.num.min(i + size, s.len)
+                p.push(s[i..end])
+                i = end
+            }
+            p.finish()
+            assert json_of(mut p) == want
+        }
+    }
+}
+
+test "state defaults are worked out from the ones above" {
+    let p = ready()
+    p.parse("$$n = 2\n$$m = $$n * 3 + 1\n$$s = @Sum(@Each([1, 2], \"i\", i * 10))\n$$t = \"n\" + $$n\nroot = Card([Title($$u)])")
+    assert p.as_f64(p.state("$$m") ?? Value.null()) == .Some(7.0)
+    assert p.as_f64(p.state("$$s") ?? Value.null()) == .Some(30.0)
+    assert p.to_str(p.state("$$t") ?? Value.null()) == .Some("n2")
+    assert p.kind(p.state("$$u") ?? p.root() ?? Value.null()) == .Null
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "chat"
+    entry: "chat.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "openui" }]
+}
