@@ -1,0 +1,385 @@
+/// The parser: whole programs with [[Parser.parse]], streamed ones with [[Parser.push]].
+namespace openui
+
+/// A value inside a [[Parser]]'s current result. It lasts until the parser's next `parse`, `push`,
+/// `set`, `finish` or `reset`; after that it reads as null. Use it only with the parser it
+/// came from.
+@derive(Copy)
+pub struct Value { priv id: u32, priv round: u64 }
+
+@derive(Copy)
+priv struct Request { priv name: u32, priv args: Span }
+
+@derive(Copy)
+priv struct Span { priv from: u64, priv n: u64 }
+
+/// Parses OpenUI Lang against one [[Library]] and holds the latest result.
+///
+/// Parsing never fails: whatever is broken is dropped, the rest renders, and [[Parser.issues]] says
+/// what happened. Buffers are reused, so a warm parser does not allocate.
+///
+/// ```blood
+/// let ui = openui.Parser.new(move library)
+/// ui.push("root = Card([ti")
+/// ui.push("tle])\ntitle = Header(\"Hi\")")
+/// ui.finish()
+/// ```
+pub struct Parser {
+    priv lib: Library
+    priv cleaner: Cleaner
+    priv tokens: Vec<Token>
+    priv closers: std.bytes.Bytes
+    priv closed: std.bytes.Bytes
+    priv open: Vec<u8>
+
+    priv statements: Vec<Statement>
+    priv by_name: Vec<u32>
+
+    priv buffer: std.bytes.Bytes
+    priv settled: std.bytes.Bytes
+    priv settled_count: u64
+    priv settled_mark: Mark
+    priv settled_statements: u64
+    priv replaced: Vec<Statement>
+    priv dirty: bool
+
+    priv root: u32
+    priv root_expr: u32
+    priv partial: bool
+    priv count: u64
+    priv unresolved: Vec<u32>
+    priv orphaned: Vec<u32>
+    priv issues: Vec<IssueData>
+    priv states: Vec<StateValue>
+    priv state_of: Vec<u32>
+    priv queries: Vec<Request>
+    priv mutations: Vec<Request>
+
+    priv current: u32
+    priv depth: u32
+    priv path: Vec<u64>
+    priv scope: Vec<u32>
+    priv scope_base: u64
+    priv order: Vec<u32>
+    priv round: u64
+    priv work: u64
+    priv scratch: std.bytes.Bytes
+
+    priv deepest: u32
+    priv any_kept: bool
+    /// Redefinitions leave old results behind; past this many nodes the program is parsed anew.
+    priv compact_at: u64
+    priv keeping: bool
+    priv keepable: bool
+    priv uses: Vec<u32>
+    priv kept_uses: Vec<u32>
+    priv cleaned: u64
+}
+
+pub fn Parser.new(move library: Library) -> Parser {
+    let mark = library.mark
+    Parser {
+        lib: move library, cleaner: cleaner_new(), tokens: [], closers: std.bytes.Bytes.new(), closed: std.bytes.Bytes.new(), open: [],
+        statements: [], by_name: [], buffer: std.bytes.Bytes.new(), settled: std.bytes.Bytes.new(),
+        settled_count: 0, settled_mark: mark, settled_statements: 0, replaced: [], dirty: false,
+        root: NULL, root_expr: NONE, partial: true, count: 0, unresolved: [], orphaned: [], issues: [],
+        states: [], state_of: [], queries: [], mutations: [], current: NONE, depth: 0, path: [], scope: [],
+        scope_base: 0, order: [], round: 0,         work: 0, scratch: std.bytes.Bytes.new(), deepest: 0, any_kept: false, compact_at: 0,         keeping: false,
+        keepable: false, uses: [], kept_uses: [], cleaned: 0
+    }
+}
+
+/// Parse a whole program.
+pub fn Parser.parse(mut p: Parser, source: [u8]) {
+    p.reset()
+    clean(mut p.cleaner, source)
+    let r = p.cleaner.range
+    if r.from == r.to { return }
+    let partial = parse_text(mut p, r, false, true)
+    p.dirty = true
+    p.partial = partial
+    p.count = p.statements.len()
+    if p.count > 0 { build(mut p, 0) }
+}
+
+/// Forget the program and any streamed text.
+pub fn Parser.reset(mut p: Parser) {
+    p.buffer.clear()
+    p.cleaned = 0
+    p.dirty = false
+    unsettle(mut p)
+    clear_result(mut p)
+}
+
+/// Add streamed text and update the result.
+pub fn Parser.push(mut p: Parser, chunk: [u8]) {
+    if p.dirty { p.reset() }
+    append(mut p, chunk)
+    update(mut p, false)
+}
+
+/// Replace the streamed text, which usually is the old text with more at the end.
+pub fn Parser.set(mut p: Parser, text: [u8]) {
+    if p.dirty { p.reset() }
+    let old = p.buffer.len()
+    if text.len < old || !same_bytes(text[0..old], p.buffer) { p.reset() }
+    let known = p.buffer.len()
+    append(mut p, text[known..])
+    update(mut p, false)
+}
+
+/// Update the result now that no more text will come.
+pub fn Parser.finish(mut p: Parser) {
+    if !p.dirty { update(mut p, true) }
+}
+
+priv fn append(mut p: Parser, chunk: [u8]) {
+    // The other half of a character may follow: then its first half was cleaned as text.
+    if ends_in_high(p.buffer) { p.cleaned = 0 }
+    push_chunk(mut p.buffer, chunk)
+}
+
+priv fn unsettle(mut p: Parser) {
+    for s in p.statements { p.by_name[s.name.to_u64()] = 0 }
+    p.statements.clear()
+    p.replaced.clear()
+    p.kept_uses.clear()
+    p.settled.clear()
+    p.settled_count = 0
+    p.settled_statements = 0
+    clear_states(mut p)
+    arena_rewind(mut p.lib.arena, p.lib.mark)
+    p.settled_mark = p.lib.mark
+    p.any_kept = false
+    p.compact_at = 0
+}
+
+priv fn update(mut p: Parser, complete: bool) {
+    clear_states(mut p)
+    while p.statements.len() > p.settled_statements {
+        p.by_name[p.statements[p.statements.len() - 1].name.to_u64()] = 0
+        p.statements.truncate(p.statements.len() - 1)
+    }
+    for s in p.replaced { p.statements[p.by_name[s.name.to_u64()].to_u64() - 1] = s }
+    p.replaced.clear()
+    arena_rewind(mut p.lib.arena, p.settled_mark)
+    clear_result(mut p)
+
+    clean_more(mut p.cleaner, p.buffer, p.cleaned)
+    p.cleaned = p.buffer.len()
+    let r = p.cleaner.range
+    let length = r.to - r.from
+    // A fence that just opened can change text that was already parsed.
+    if length < p.settled.len() || !same_bytes(p.cleaner.out.view_range(r.from, r.from + p.settled.len()), p.settled) {
+        unsettle(mut p)
+    }
+    settle(mut p)
+    if p.compact_at != 0 && p.lib.arena.nodes.len() > p.compact_at {
+        unsettle(mut p)
+        settle(mut p)
+        p.compact_at = 0
+    }
+    let from = skip_space(p.cleaner.out.view_range(0, r.to), r.from + p.settled.len())
+    p.partial = false
+    if from >= r.to {
+        p.partial = p.settled_count == 0
+        p.count = p.settled_count
+        if p.settled_count > 0 { build(mut p, 0) }
+        return
+    }
+    let tail = Range { from, to: r.to }
+    let before = p.settled_count
+    let partial = parse_text(mut p, tail, true, true)
+    p.partial = partial
+    p.count = p.settled_count
+    p.settled_count = before
+    if p.statements.is_empty() { return }
+    let growing = if complete { 0 } else { growing_state(mut p, tail) }
+    build(mut p, growing)
+}
+
+priv fn settle(mut p: Parser) {
+    let r = p.cleaner.range
+    let start = r.from + p.settled.len()
+    let i = start
+    let depth: u64 = 0
+    let ternary: u64 = 0
+    let quote: u8 = 0
+    while i < r.to {
+        let c = p.cleaner.out.byte(i)
+        i += 1
+        if quote != 0 {
+            if c == '\\' { i += 1 } else if c == quote { quote = 0 }
+            continue
+        }
+        match c {
+            '"' | '\'' => quote = c
+            '(' | '[' | '{' => depth += 1
+            ')' | ']' | '}' => if depth > 0 { depth -= 1 }
+            '?' => if depth == 0 { ternary += 1 }
+            ':' => if depth == 0 && ternary > 0 { ternary -= 1 }
+            '\n' => {
+                if depth > 0 || ternary > 0 { continue }
+                let j = i
+                while j < r.to {
+                    let d = p.cleaner.out.byte(j)
+                    if d != ' ' && d != '\t' && d != '\r' && d != '\n' { break }
+                    j += 1
+                }
+                if j < r.to && p.cleaner.out.byte(j) == '?' { continue }
+                let _ = parse_text(mut p, Range { from: start, to: i - 1 }, false, false)
+                start = i
+            }
+            _ => {}
+        }
+    }
+    let known = r.from + p.settled.len()
+    if start > known {
+        let more = p.cleaner.out.view_range(known, start)
+        p.settled.push_bytes(more)
+        keep_finished(mut p)
+    }
+    p.settled_mark = arena_mark(p.lib.arena)
+    p.settled_statements = p.statements.len()
+}
+
+/// The `$$name` that ends the text and may still be growing (`$$d` of `$$dishes`), or 0. Not when
+/// the pending text also has the same name in full.
+priv fn growing_state(mut p: Parser, tail: Range) -> u32 {
+    let raw = p.buffer.view_of()
+    let i = raw.len
+    while i > 0 && is_word(raw[i - 1]) { i -= 1 }
+    if i == raw.len || i == 0 || raw[i - 1] != '$' { return 0 }
+    let name = raw[i - 1..]
+    let text = p.cleaner.out.view_range(tail.from, tail.to)
+    if text.len < name.len || !same_bytes(text[text.len - name.len..], name) { return 0 }
+    let body = text[0..text.len - name.len]
+    let at_text: u64 = 0
+    loop {
+        let hit = body.find(at_text, body.len, name)
+        if hit >= body.len { break }
+        let end = hit + name.len
+        if end == body.len || !is_word(body[end]) { return 0 }
+        at_text = hit + 1
+    }
+    intern(mut p.lib.arena, name)
+}
+
+priv fn parse_text(mut p: Parser, r: Range, pending: bool, close: bool) -> bool {
+    let base = p.lib.arena.text.len()
+    p.closers.clear()
+    let text = p.cleaner.out.view_range(r.from, r.to)
+    let partial = close && auto_close(mut p.closers, text, mut p.open)
+    p.lib.arena.text.push_bytes(text)
+    p.tokens.clear()
+    if partial {
+        p.closed.clear()
+        p.closed.push_bytes(text)
+        p.closed.push_bytes(p.closers)
+        p.lib.arena.text.push_bytes(p.closers)
+        lex(mut p.lib.arena, mut p.tokens, p.closed, base)
+    } else {
+        lex(mut p.lib.arena, mut p.tokens, text, base)
+    }
+    parse_statements(mut p, pending, partial)
+    partial
+}
+
+@derive(Copy)
+priv struct Piece { priv next: u64, priv to: u64, priv stateful: bool }
+
+priv fn gather(mut toks: Vec<Token>, from: u64, end: u64) -> Piece {
+    let i = from
+    let to = from
+    let depth: u64 = 0
+    let ternary: u64 = 0
+    let stateful = false
+    while i < end {
+        let tok = toks[i]
+        match tok.t {
+            .Newline => {
+                if depth == 0 && ternary == 0 {
+                    let j = i + 1
+                    while j < end && toks[j].t == .Newline { j += 1 }
+                    if j >= end || toks[j].t != .Question { break }
+                }
+                i += 1
+                continue
+            }
+            .LParen | .LBrack | .LBrace => depth += 1
+            .RParen | .RBrack | .RBrace => if depth > 0 { depth -= 1 }
+            .Question => if depth == 0 { ternary += 1 }
+            .Colon => if depth == 0 && ternary > 0 { ternary -= 1 }
+            .State => stateful = true
+            _ => {}
+        }
+        toks[to] = tok
+        to += 1
+        i += 1
+    }
+    Piece { next: i, to, stateful }
+}
+
+priv fn parse_statements(mut p: Parser, pending: bool, partial: bool) {
+    let i: u64 = 0
+    let end = p.tokens.len() - 1
+    while i < end {
+        let tok = p.tokens[i]
+        if tok.t == .Newline { i += 1; continue }
+        let named = tok.t == .Ident || tok.t == .Type || tok.t == .State
+        if !named || p.tokens[i + 1].t != .Equals {
+            while i < end && p.tokens[i].t != .Newline { i += 1 }
+            continue
+        }
+        let from = i + 2
+        let piece = gather(mut p.tokens, from, end)
+        i = piece.next
+        if piece.to == from { continue }
+        p.settled_count += 1
+        let name = tok.v.to_u32()
+        let known = get_at(p.by_name, name)
+        // While a new value for a name is incomplete, the old one stays.
+        if pending && partial && known != 0 && !p.statements[known.to_u64() - 1].pending { continue }
+        let s = parse_statement(mut p, name, tok.t == .State, from, piece)
+        s.pending = pending
+        if known == 0 {
+            p.statements.push(s)
+            let index = p.statements.len().to_u32()
+            set_at(mut p.by_name, name, index)
+        } else {
+            let old = p.statements[known.to_u64() - 1]
+            if !pending { drop_kept(mut p) }
+            else if !old.pending { p.replaced.push(old) }
+            p.statements[known.to_u64() - 1] = s
+        }
+    }
+}
+
+priv fn drop_kept(mut p: Parser) {
+    if !p.any_kept { return }
+    p.any_kept = false
+    p.kept_uses.clear()
+    for i in 0..p.statements.len() { p.statements[i].kept = NONE }
+    if p.compact_at == 0 { p.compact_at = p.lib.arena.nodes.len() * 2 + 4096 }
+}
+
+priv fn parse_statement(mut p: Parser, name: u32, state: bool, from: u64, piece: Piece) -> Statement {
+    let calls = p.lib.arena.calls.len()
+    let c = Cursor { i: from, end: piece.to, depth: 0, calls: 0 }
+    let expr = parse_expr(mut p.lib.arena, p.tokens, mut c, 0)
+    let n = at(p.lib.arena, expr)
+    let outer = n.tag == .Call && is_component_call(call_of(p.lib.arena, n))
+    for i in calls..p.lib.arena.calls.len() {
+        let call = p.lib.arena.calls[i]
+        if !is_component_call(call) { continue }
+        let nth = if !outer { call.origin.nth } else if i == n.w { NONE } else { call.origin.nth - 1 }
+        p.lib.arena.calls[i].origin = Origin { statement: name, nth }
+    }
+    let called = if n.tag == .Call { p.lib.arena.calls[n.w].name } else { NONE }
+    let kind: Kind = if called == NAME_QUERY { .Query } else if called == NAME_MUTATION { .Mutation }
+        else if state { .State } else { .Value }
+    Statement {
+        name, kind, stateful: piece.stateful, pending: false, visiting: false, reached: false, expr,
+        as_value: NONE, as_expr: NONE, kept: NONE, height: 0, expr_height: 0, uses: Range { from: 0, to: 0 }
+    }
+}

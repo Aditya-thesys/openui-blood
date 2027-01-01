@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: thesysdev/openui
+          ref: bc6ce32001122192aefd327786685fc941cc9ad5
+          path: openui
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test --release
+      - name: Compare with lang-core
+        run: |
+          blood build check.main --opt 3 -o check
+          npm --prefix tools ci --ignore-scripts
+          node tools/compare.mjs ./check openui

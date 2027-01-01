@@ -1,0 +1,68 @@
+namespace openui
+
+priv fn shown(x: f64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_number(mut b, x)
+    b.to_str() ?? "?"
+}
+
+test "numbers print as JavaScript prints them" {
+    assert shown(0.1) == "0.1"
+    assert shown(-1.5) == "-1.5"
+    assert shown(100.0) == "100"
+    assert shown(1e21) == "1e+21"
+    assert shown(1.5e300) == "1.5e+300"
+    assert shown(123456789012345680000.0) == "123456789012345680000"
+    assert shown(0.000001) == "0.000001"
+    assert shown(0.0000001) == "1e-7"
+    assert shown(1.25e-9) == "1.25e-9"
+    assert shown(-0.0) == "0"
+    assert shown(0.1 + 0.2) == "0.30000000000000004"
+}
+
+test "numbers read as JavaScript reads them" {
+    assert parse_number("") == 0.0
+    assert parse_number(" 12 ") == 12.0
+    assert parse_number("0x1F") == 31.0
+    assert parse_number(".5") == 0.5
+    assert parse_number("5.") == 5.0
+    assert parse_number("-1e3") == -1000.0
+    assert parse_number("+7") == 7.0
+    assert parse_number("1e400") == std.f64.INFINITY
+    assert parse_number("12px").is_nan()
+    assert parse_number("1e").is_nan()
+}
+
+test "white space includes JavaScript's wide characters" {
+    assert skip_space("\u{feff}\u{a0} \u{3000}x", 0) == 9
+    assert trim_end("x\u{2003}\n", 0, 5) == 1
+}
+
+test "rewinding forgets names and keeps older ones" {
+    let a = arena_new()
+    let one = intern(mut a, "one")
+    let m = arena_mark(a)
+    let two = intern(mut a, "two")
+    assert intern(mut a, "two") == two && two != one
+    arena_rewind(mut a, m)
+    assert a.names.len() == 1
+    assert intern(mut a, "three") == two
+    assert intern(mut a, "one") == one
+}
+
+test "objects keep JavaScript's key order" {
+    let a = arena_new()
+    for key in ["b", "2", "a", "1", "b"] {
+        let k = add_text(mut a, key)
+        let v = add_num(mut a, a.stack.len().to_f64())
+        a.stack.push(k)
+        a.stack.push(v)
+    }
+    let o = end_obj(mut a, 0)
+    let n = at(a, o)
+    assert n.n == 4
+    assert text_of(a, kid(a, n.w)).eq("1")
+    assert text_of(a, kid(a, n.w + 2)).eq("2")
+    assert text_of(a, kid(a, n.w + 4)).eq("b")
+    assert num_of(at(a, kid(a, n.w + 5))) == 8.0
+}

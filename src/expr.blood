@@ -1,0 +1,221 @@
+/// Tokens to expressions: precedence climbing that turns anything unexpected into `null`.
+namespace openui
+
+/// Deepest expression nesting, and the longest chain of operators in one expression. Deeper input
+/// reads as `null` there, so hostile text cannot overflow the stack.
+priv const MAX_DEPTH: u32 = 1024
+
+priv const OP_OR: u8 = 0
+priv const OP_AND: u8 = 1
+priv const OP_EQ: u8 = 2
+priv const OP_NE: u8 = 3
+priv const OP_GT: u8 = 4
+priv const OP_LT: u8 = 5
+priv const OP_GE: u8 = 6
+priv const OP_LE: u8 = 7
+priv const OP_ADD: u8 = 8
+priv const OP_SUB: u8 = 9
+priv const OP_MUL: u8 = 10
+priv const OP_DIV: u8 = 11
+priv const OP_MOD: u8 = 12
+priv const OP_NOT: u8 = 13
+priv const OP_NEG: u8 = 14
+priv const OP_TEXT: [str; 15] = ["||", "&&", "==", "!=", ">", "<", ">=", "<=", "+", "-", "*", "/", "%", "!", "-"]
+
+priv const PREC_UNARY: u8 = 8
+priv const PREC_MEMBER: u8 = 9
+
+@derive(Copy)
+priv struct Cursor { priv i: u64, priv end: u64, priv depth: u32, priv calls: u32 }
+
+@inline
+priv fn peek(toks: Vec<Token>, c: Cursor) -> T { if c.i < c.end { toks[c.i].t } else { .End } }
+
+@inline
+priv fn infix(t: T) -> (u8, u8) {
+    match t {
+        .Question => (1, 0)
+        .Or => (2, OP_OR)
+        .And => (3, OP_AND)
+        .EqEq => (4, OP_EQ)
+        .NotEq => (4, OP_NE)
+        .Greater => (5, OP_GT)
+        .Less => (5, OP_LT)
+        .GreaterEq => (5, OP_GE)
+        .LessEq => (5, OP_LE)
+        .Plus => (6, OP_ADD)
+        .Minus => (6, OP_SUB)
+        .Star => (7, OP_MUL)
+        .Slash => (7, OP_DIV)
+        .Percent => (7, OP_MOD)
+        .Dot | .LBrack => (PREC_MEMBER, 0)
+        _ => (0, 0)
+    }
+}
+
+priv fn parse_expr(mut a: Arena, toks: Vec<Token>, mut c: Cursor, min: u8) -> u32 {
+    let entry = c.depth
+    if entry >= MAX_DEPTH { c.i += 1; return NULL_EXPR }
+    c.depth += 1
+    let left = parse_prefix(mut a, toks, mut c)
+    loop {
+        let t = peek(toks, c)
+        let (prec, op) = infix(t)
+        if prec <= min || c.depth >= MAX_DEPTH { break }
+        c.depth += 1
+        c.i += 1
+        left = match t {
+            .Question => {
+                let yes = parse_expr(mut a, toks, mut c, 0)
+                if peek(toks, c) == .Colon { c.i += 1 }
+                let no = parse_expr(mut a, toks, mut c, 0)
+                add_cond(mut a, left, yes, no)
+            }
+            .Dot => {
+                let name = field_name(mut a, toks, mut c)
+                add(mut a, .Member, 0, left, name.to_u64())
+            }
+            .LBrack => {
+                let index = parse_expr(mut a, toks, mut c, 0)
+                if peek(toks, c) == .RBrack { c.i += 1 }
+                add(mut a, .Index, 0, left, index.to_u64())
+            }
+            _ => {
+                let right = parse_expr(mut a, toks, mut c, prec)
+                add(mut a, .Binary, op, left, right.to_u64())
+            }
+        }
+    }
+    c.depth = entry
+    left
+}
+
+priv fn add_cond(mut a: Arena, cond: u32, yes: u32, no: u32) -> u32 {
+    let from = a.kids.len()
+    a.kids.push(cond)
+    a.kids.push(yes)
+    a.kids.push(no)
+    add(mut a, .Cond, 0, 3, from)
+}
+
+priv fn field_name(mut a: Arena, toks: Vec<Token>, mut c: Cursor) -> u32 {
+    let i = c.i
+    c.i += 1
+    if i >= c.end { return add_text(mut a, "?") }
+    let v = toks[i].v
+    match toks[i].t {
+        .Str => v.to_u32()
+        .Ident | .Type => name_text(a, v.to_u32())
+        .Num => {
+            let from = a.text.len()
+            push_number(mut a.text, std.f64.from_bits(v))
+            end_text(mut a, from)
+        }
+        .State => {
+            let n = at(a, name_text(a, v.to_u32()))
+            add(mut a, .Str, 0, n.n - 1, n.w + 1)
+        }
+        _ => add_text(mut a, "?")
+    }
+}
+
+priv fn parse_prefix(mut a: Arena, toks: Vec<Token>, mut c: Cursor) -> u32 {
+    if c.i >= c.end { c.i += 1; return NULL_EXPR }
+    let tok = toks[c.i]
+    let name = tok.v.to_u32()
+    let call = c.i + 1 < c.end && toks[c.i + 1].t == .LParen
+    c.i += 1
+    match tok.t {
+        .Str => name
+        .Num => add(mut a, .Num, 0, 0, tok.v)
+        .True => TRUE
+        .False => FALSE
+        .Null => NULL_EXPR
+        .Ident => add(mut a, .Ref, 0, name, 0)
+        .Type => {
+            // Built-ins need their `@`; only Action(...) goes without.
+            if call && (builtin_index(name) == NONE || name == NAME_ACTION) { return parse_call(mut a, toks, mut c, name, false) }
+            add(mut a, .Ref, 0, name, 0)
+        }
+        .At => {
+            if call { return parse_call(mut a, toks, mut c, name, builtin_index(name) == NONE) }
+            add(mut a, .Ref, 0, name, 0)
+        }
+        .State => {
+            if peek(toks, c) != .Equals { return add(mut a, .State, 0, name, 0) }
+            c.i += 1
+            let value = parse_expr(mut a, toks, mut c, 0)
+            add(mut a, .Assign, 0, name, value.to_u64())
+        }
+        .LBrack => {
+            let base = a.stack.len()
+            parse_items(mut a, toks, mut c, .RBrack)
+            end_arr(mut a, base)
+        }
+        .LBrace => {
+            let base = a.stack.len()
+            loop {
+                let t = peek(toks, c)
+                if t == .RBrace || t == .End { break }
+                let key = field_name(mut a, toks, mut c)
+                if peek(toks, c) == .Colon { c.i += 1 }
+                let value = parse_expr(mut a, toks, mut c, 0)
+                a.stack.push(key)
+                a.stack.push(value)
+                if peek(toks, c) == .Comma { c.i += 1 }
+            }
+            c.i += 1
+            let n = (a.stack.len() - base) / 2
+            let from = end_list(mut a, base)
+            add(mut a, .Obj, 0, n.to_u32(), from)
+        }
+        .LParen => {
+            let inner = parse_expr(mut a, toks, mut c, 0)
+            if peek(toks, c) == .RParen { c.i += 1 }
+            inner
+        }
+        .Not => {
+            let x = parse_expr(mut a, toks, mut c, PREC_UNARY)
+            add(mut a, .Unary, OP_NOT, 0, x.to_u64())
+        }
+        .Minus => {
+            let x = parse_expr(mut a, toks, mut c, PREC_UNARY)
+            add(mut a, .Unary, OP_NEG, 0, x.to_u64())
+        }
+        _ => NULL_EXPR
+    }
+}
+
+priv fn parse_items(mut a: Arena, toks: Vec<Token>, mut c: Cursor, close: T) {
+    loop {
+        let t = peek(toks, c)
+        if t == close || t == .End { break }
+        let item = parse_expr(mut a, toks, mut c, 0)
+        a.stack.push(item)
+        if peek(toks, c) == .Comma { c.i += 1 }
+    }
+    c.i += 1
+}
+
+priv fn parse_call(mut a: Arena, toks: Vec<Token>, mut c: Cursor, name: u32, custom: bool) -> u32 {
+    c.i += 1
+    let origin = NO_ORIGIN
+    if !custom && name > NAME_MUTATION {
+        origin.nth = c.calls
+        c.calls += 1
+    }
+    let base = a.stack.len()
+    parse_items(mut a, toks, mut c, .RParen)
+    let args = end_arr(mut a, base)
+    add_call(mut a, CallData { name, args, named: 0, origin, custom })
+}
+
+@inline
+priv fn add_call(mut a: Arena, call: CallData) -> u32 {
+    let i = a.calls.len()
+    a.calls.push(call)
+    add(mut a, .Call, 0, 0, i)
+}
+
+@inline
+priv fn call_of(a: Arena, n: Node) -> CallData { a.calls[n.w] }

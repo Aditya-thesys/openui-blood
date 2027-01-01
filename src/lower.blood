@@ -1,0 +1,542 @@
+/// Expressions to rendered values: follow references, name and check component arguments, and keep
+/// what only the runtime can work out (state, queries, operators, built-ins) as expressions.
+namespace openui
+
+/// Reference chains deeper than this read as unresolved.
+priv const MAX_LOWER: u32 = 1024
+/// Results that met an unresolved name are not reused, because the same name can resolve elsewhere.
+/// Past this many, they are, so that hostile programs stay linear.
+priv const MAX_REPLAYS: u64 = 65536
+
+@derive(Copy)
+priv struct Statement {
+    priv name: u32
+    priv kind: Kind
+    priv stateful: bool
+    priv pending: bool
+    priv visiting: bool
+    priv reached: bool
+    priv expr: u32
+    priv as_value: u32
+    priv as_expr: u32
+    priv kept: u32
+    priv height: u32
+    priv expr_height: u32
+    priv uses: Range
+}
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum Kind { Value, State, Query, Mutation }
+
+@inline
+priv fn is_component_call(c: CallData) -> bool { !c.custom && c.name > NAME_MUTATION }
+
+@inline
+priv fn statement_index(p: Parser, name: u32) -> u32 { get_at(p.by_name, name) }
+
+priv fn resolve(mut p: Parser, name: u32, expr: bool) -> u32 {
+    let index = statement_index(p, name)
+    if index == 0 || p.statements[index.to_u64() - 1].visiting || p.depth > MAX_LOWER {
+        return cut(mut p, name, expr)
+    }
+    let i = index.to_u64() - 1
+    let s = p.statements[i]
+    if p.keeping {
+        p.uses.push(index)
+        if s.kind != .Query && s.kind != .Mutation {
+            if expr || s.kept == NONE || p.depth + s.height > MAX_LOWER { p.keepable = false; return NULL }
+            if p.depth + s.height > p.deepest { p.deepest = p.depth + s.height }
+            return s.kept
+        }
+    } else if !s.reached { reach(mut p, index) }
+    if s.kind == .Query || s.kind == .Mutation {
+        return add(mut p.lib.arena, .Source, if s.kind == .Mutation { 1 } else { 0 }, name, 0)
+    }
+    let known = if expr { s.as_expr } else { s.as_value }
+    if known != NONE {
+        let height = p.depth + if expr { s.expr_height } else { s.height }
+        if height > MAX_LOWER { return cut(mut p, name, expr) }
+        if height > p.deepest { p.deepest = height }
+        return known
+    }
+    p.statements[i].visiting = true
+    let deepest = p.deepest
+    p.deepest = p.depth
+    let outer = p.current
+    p.current = name
+    let before = p.unresolved.len()
+    let value = if expr { lower_expr(mut p, s.expr) } else { lower(mut p, s.expr) }
+    if !expr && at(p.lib.arena, value).tag == .Element { value = with_statement(mut p.lib.arena, value, name) }
+    if p.unresolved.len() == before || before > MAX_REPLAYS {
+        let height = p.deepest - p.depth
+        if expr { p.statements[i].as_expr = value; p.statements[i].expr_height = height }
+        else { p.statements[i].as_value = value; p.statements[i].height = height }
+    }
+    if deepest > p.deepest { p.deepest = deepest }
+    p.current = outer
+    p.statements[i].visiting = false
+    value
+}
+
+@inline
+priv fn deeper(mut p: Parser) {
+    p.depth += 1
+    if p.depth > p.deepest { p.deepest = p.depth }
+}
+
+priv fn cut(mut p: Parser, name: u32, expr: bool) -> u32 {
+    p.unresolved.push(name)
+    if expr { add(mut p.lib.arena, .Hole, 0, name, 0) } else { NULL }
+}
+
+priv fn reach(mut p: Parser, index: u32) {
+    p.uses.push(index)
+    while !p.uses.is_empty() {
+        let top = p.uses.len() - 1
+        let i = p.uses[top].to_u64() - 1
+        p.uses.truncate(top)
+        if p.statements[i].reached { continue }
+        p.statements[i].reached = true
+        if p.statements[i].as_value == NONE || p.statements[i].as_value != p.statements[i].kept { continue }
+        for j in p.statements[i].uses.from..p.statements[i].uses.to { p.uses.push(p.kept_uses[j]) }
+    }
+}
+
+/// Lower finished statements ahead of time where the result is final: no problems, no missing
+/// names, and nothing that reads differently once the program is complete. Streaming then only
+/// lowers what is still changing.
+priv fn keep_finished(mut p: Parser) {
+    p.partial = false
+    let i = p.statements.len()
+    while i > 0 {
+        i -= 1
+        let s = p.statements[i]
+        if s.kept != NONE || s.kind != .Value { continue }
+        let mark = arena_mark(p.lib.arena)
+        p.keeping = true
+        p.keepable = true
+        p.uses.clear()
+        p.current = s.name
+        p.depth = 0
+        p.deepest = 0
+        let v = lower(mut p, s.expr)
+        if at(p.lib.arena, v).tag == .Element { v = with_statement(mut p.lib.arena, v, s.name) }
+        p.keeping = false
+        if p.keepable && p.issues.is_empty() && p.unresolved.is_empty() {
+            let from = p.kept_uses.len()
+            for u in p.uses { p.kept_uses.push(u) }
+            p.statements[i].kept = v
+            p.statements[i].height = p.deepest
+            p.any_kept = true
+            p.statements[i].uses = Range { from, to: p.kept_uses.len() }
+        } else {
+            arena_rewind(mut p.lib.arena, mark)
+            p.issues.clear()
+            p.unresolved.clear()
+        }
+        p.uses.clear()
+    }
+    p.current = NONE
+}
+
+priv fn with_statement(mut a: Arena, id: u32, name: u32) -> u32 {
+    let i = at(a, id).w
+    let e = a.elements[i]
+    if e.statement == NONE || e.statement == name {
+        a.elements[i].statement = name
+        return id
+    }
+    add_element(mut a, ElementData { statement: name, ..e })
+}
+
+@inline
+priv fn add_element(mut a: Arena, e: ElementData) -> u32 {
+    let i = a.elements.len()
+    a.elements.push(e)
+    add(mut a, .Element, 0, 0, i)
+}
+
+priv fn lower(mut p: Parser, id: u32) -> u32 {
+    let n = at(p.lib.arena, id)
+    match n.tag {
+        .Ref => {
+            deeper(mut p)
+            let v = resolve(mut p, n.n, false)
+            p.depth -= 1
+            v
+        }
+        .NullExpr | .Hole => NULL
+        .Arr => lower_items(mut p, id, n)
+        .Obj => {
+            deeper(mut p)
+            let base = p.lib.arena.stack.len()
+            for i in 0..n.n.to_u64() {
+                let key = kid(p.lib.arena, n.w + i * 2)
+                let v = lower(mut p, kid(p.lib.arena, n.w + i * 2 + 1))
+                if is_proto(p.lib.arena, key) { continue }
+                p.lib.arena.stack.push(key)
+                p.lib.arena.stack.push(v)
+            }
+            p.depth -= 1
+            end_obj(mut p.lib.arena, base)
+        }
+        .Call => {
+            deeper(mut p)
+            let v = lower_call(mut p, id, call_of(p.lib.arena, n))
+            p.depth -= 1
+            v
+        }
+        .State | .Source | .Binary | .Unary | .Cond | .Member | .Index | .Assign => lower_expr(mut p, id)
+        _ => id
+    }
+}
+
+@inline
+priv fn is_proto(a: Arena, key: u32) -> bool { at(a, key).n == 9 && same_bytes(text_of(a, key), "__proto__") }
+
+priv fn lower_items(mut p: Parser, id: u32, n: Node) -> u32 {
+    let plain = true
+    for i in 0..n.n.to_u64() {
+        let t = at(p.lib.arena, kid(p.lib.arena, n.w + i)).tag
+        if t != .Num && t != .Str && t != .Bool { plain = false; break }
+    }
+    if plain { return id }
+    deeper(mut p)
+    let base = p.lib.arena.stack.len()
+    for i in 0..n.n.to_u64() {
+        let item = kid(p.lib.arena, n.w + i)
+        let v = lower(mut p, item)
+        // Components and references that came to nothing leave no gap.
+        if v == NULL {
+            let t = at(p.lib.arena, item).tag
+            if t == .Call || t == .Ref { continue }
+        }
+        p.lib.arena.stack.push(v)
+    }
+    p.depth -= 1
+    end_arr(mut p.lib.arena, base)
+}
+
+priv fn lower_call(mut p: Parser, id: u32, c: CallData) -> u32 {
+    let known = get_at(p.lib.call_of, c.name) != 0
+    if c.custom && !known && !is_reserved(c.name) {
+        report_unknown_function(mut p, name_text(p.lib.arena, c.name))
+        return NULL
+    }
+    if is_reserved(c.name) {
+        let name = name_text(p.lib.arena, c.name)
+        report_text(mut p, .InlineReserved, name, "", name, "() must be declared as a top-level statement, not used inline as a value", 0)
+        return NULL
+    }
+    if known { return lower_expr(mut p, id) }
+    let index = get_at(p.lib.component_of, c.name)
+    let name = name_text(p.lib.arena, c.name)
+    if index == 0 { report_unknown_component(mut p, name); return NULL }
+
+    let def = p.lib.components[index.to_u64() - 1]
+    let args = at(p.lib.arena, c.args)
+    let count = def.params.to - def.params.from
+    let given = args.n.to_u64()
+    let base = p.lib.arena.stack.len()
+    let drop = false
+    for i in 0..(if given < count { given } else { count }) {
+        let param = p.lib.params[def.params.from + i]
+        let value = lower(mut p, kid(p.lib.arena, args.w + i))
+        p.path.push(param.key.to_u64())
+        let next = check(mut p, value, param.shape, name)
+        p.path.truncate(p.path.len() - 1)
+        if next == INVALID {
+            next = replacement(param.required, param.fallback)
+            if next == INVALID { drop = true; next = value }
+            else if next == UNDEFINED { continue }
+        }
+        p.lib.arena.stack.push(param.key)
+        p.lib.arena.stack.push(next)
+    }
+    if given > count { report_excess(mut p, name, count, given) }
+
+    let missing = false
+    for i in def.params.from..def.params.to {
+        let param = p.lib.params[i]
+        if !param.required { continue }
+        let slot = stack_slot(p.lib.arena, base, param.key)
+        let present = slot != std.u64.MAX
+        if present && (p.lib.arena.stack[slot] != NULL || p.lib.shapes[param.shape.to_u64()].nullable) { continue }
+        if param.fallback != UNDEFINED {
+            if present { p.lib.arena.stack[slot] = param.fallback }
+            else {
+                p.lib.arena.stack.push(param.key)
+                p.lib.arena.stack.push(param.fallback)
+            }
+            continue
+        }
+        missing = true
+        p.path.push(param.key.to_u64())
+        report_required(mut p, name, present, def.signature)
+        p.path.truncate(p.path.len() - 1)
+    }
+    if missing || drop {
+        p.lib.arena.stack.truncate(base)
+        return NULL
+    }
+    let dynamic = false
+    let i = base + 1
+    while i < p.lib.arena.stack.len() {
+        if is_dynamic(mut p.lib.arena, p.lib.arena.stack[i]) { dynamic = true; break }
+        i += 2
+    }
+    let props = end_obj(mut p.lib.arena, base)
+    let e = ElementData { kind: c.name, props, statement: NONE, origin: c.origin, dynamic }
+    add_element(mut p.lib.arena, e)
+}
+
+@inline
+priv fn stack_slot(a: Arena, base: u64, key: u32) -> u64 {
+    let i = base
+    while i < a.stack.len() {
+        if a.stack[i] == key { return i + 1 }
+        i += 2
+    }
+    std.u64.MAX
+}
+
+priv const KNOWN_PLAIN: u8 = 2
+priv const KNOWN_DYNAMIC: u8 = 4
+
+/// Whether a value holds anything the runtime must evaluate. Lists and objects remember the answer,
+/// because one can be used in very many places.
+priv fn is_dynamic(mut a: Arena, id: u32) -> bool {
+    let n = at(a, id)
+    if n.tag == .Element { return a.elements[n.w].dynamic }
+    if n.tag != .Arr && n.tag != .Obj { return is_expr(n.tag) }
+    if n.op >= KNOWN_PLAIN { return n.op >= KNOWN_DYNAMIC }
+    // Data shaped like an action plan is evaluated, so it cannot pose as one.
+    let dynamic = plan_steps(a, id) != NONE
+    let step: u64 = if n.tag == .Obj { 2 } else { 1 }
+    for i in 0..n.n.to_u64() {
+        if dynamic { break }
+        dynamic = is_dynamic(mut a, kid(a, n.w + i * step + step - 1))
+    }
+    a.nodes[id.to_u64()].op = if dynamic { KNOWN_DYNAMIC } else { KNOWN_PLAIN }
+    dynamic
+}
+
+priv fn lower_expr(mut p: Parser, id: u32) -> u32 {
+    let outer = p.scope_base
+    p.scope_base = p.scope.len()
+    let v = lower_in(mut p, id)
+    p.scope_base = outer
+    v
+}
+
+priv fn lower_in(mut p: Parser, id: u32) -> u32 {
+    let n = at(p.lib.arena, id)
+    deeper(mut p)
+    let v = match n.tag {
+        .Ref => if in_scope(p, n.n) { id } else { resolve(mut p, n.n, true) }
+        .Call => lower_call_in(mut p, call_of(p.lib.arena, n))
+        .Arr => {
+            let base = p.lib.arena.stack.len()
+            let same = lower_kids(mut p, n.w, n.n.to_u64(), 1)
+            if same { p.lib.arena.stack.truncate(base); id } else { end_arr(mut p.lib.arena, base) }
+        }
+        .Obj => {
+            let base = p.lib.arena.stack.len()
+            let same = lower_kids(mut p, n.w, n.n.to_u64() * 2, 2)
+            if same { p.lib.arena.stack.truncate(base); id }
+            else {
+                let from = end_list(mut p.lib.arena, base)
+                add(mut p.lib.arena, .Obj, 0, n.n, from)
+            }
+        }
+        .Cond => {
+            let base = p.lib.arena.stack.len()
+            let same = lower_kids(mut p, n.w, 3, 1)
+            if same { p.lib.arena.stack.truncate(base); id }
+            else {
+                let from = end_list(mut p.lib.arena, base)
+                add(mut p.lib.arena, .Cond, 0, 3, from)
+            }
+        }
+        .Binary | .Index => {
+            let x = lower_in(mut p, n.n)
+            let y = lower_in(mut p, n.w.to_u32())
+            if x == n.n && y == n.w.to_u32() { id } else { add(mut p.lib.arena, n.tag, n.op, x, y.to_u64()) }
+        }
+        .Unary | .Assign => {
+            let x = lower_in(mut p, n.w.to_u32())
+            if x == n.w.to_u32() { id } else { add(mut p.lib.arena, n.tag, n.op, n.n, x.to_u64()) }
+        }
+        .Member => {
+            let x = lower_in(mut p, n.n)
+            if x == n.n { id } else { add(mut p.lib.arena, .Member, 0, x, n.w) }
+        }
+        _ => id
+    }
+    p.depth -= 1
+    v
+}
+
+priv fn lower_kids(mut p: Parser, from: u64, count: u64, width: u64) -> bool {
+    let same = true
+    for i in 0..count {
+        let child = kid(p.lib.arena, from + i)
+        let next = if width == 2 && i % 2 == 0 { child } else { lower_in(mut p, child) }
+        same = same && next == child
+        p.lib.arena.stack.push(next)
+    }
+    same
+}
+
+priv fn in_scope(p: Parser, name: u32) -> bool {
+    for i in p.scope_base..p.scope.len() { if p.scope[i] == name { return true } }
+    false
+}
+
+priv fn lower_call_in(mut p: Parser, c: CallData) -> u32 {
+    let role = get_at(p.lib.call_of, c.name)
+    let name = name_text(p.lib.arena, c.name)
+    if c.custom && role == 0 && !is_reserved(c.name) { report_unknown_function(mut p, name); return NULL_EXPR }
+    let args = at(p.lib.arena, c.args)
+    let count = args.n.to_u64()
+    if c.name == NAME_EACH && count >= 3 {
+        let variable = loop_name(mut p.lib.arena, kid(p.lib.arena, args.w + 1))
+        if variable != NONE {
+            p.scope.push(variable)
+            let base = p.lib.arena.stack.len()
+            for i in 0..count {
+                let arg = kid(p.lib.arena, args.w + i)
+                let next = if i == 1 { arg } else { lower_in(mut p, arg) }
+                p.lib.arena.stack.push(next)
+            }
+            p.scope.truncate(p.scope.len() - 1)
+            let list = end_arr(mut p.lib.arena, base)
+            return add_call(mut p.lib.arena, CallData { args: list, ..c })
+        }
+    }
+    let base = p.lib.arena.stack.len()
+    let _ = lower_kids(mut p, args.w, count, 1)
+    let list = end_arr(mut p.lib.arena, base)
+    if is_reserved(c.name) { return add_call(mut p.lib.arena, CallData { args: list, ..c }) }
+    if role != 0 {
+        if is_lazy(c.name) { return add_call(mut p.lib.arena, CallData { args: list, ..c }) }
+        let def = p.lib.calls[role.to_u64() - 1]
+        let named = if builtin_index(c.name) != NONE { name_args(mut p, list, def.params) } else { check_args(mut p, name, list, def) }
+        if named != INVALID { return add_call(mut p.lib.arena, CallData { args: list, named, ..c }) }
+        if !def.action { return NULL_EXPR }
+        let empty = end_arr(mut p.lib.arena, p.lib.arena.stack.len())
+        let wrapped_base = p.lib.arena.stack.len()
+        p.lib.arena.stack.push(empty)
+        let wrapped = end_arr(mut p.lib.arena, wrapped_base)
+        return add_call(mut p.lib.arena, CallData { name: NAME_ACTION, args: wrapped, named: 0, origin: NO_ORIGIN, custom: false })
+    }
+    let index = get_at(p.lib.component_of, c.name)
+    if index == 0 {
+        report_unknown_component(mut p, name)
+        return add_call(mut p.lib.arena, CallData { args: list, ..c })
+    }
+    let named = name_args(mut p, list, p.lib.components[index.to_u64() - 1].params)
+    add_call(mut p.lib.arena, CallData { args: list, named, ..c })
+}
+
+priv fn loop_name(mut a: Arena, id: u32) -> u32 {
+    let n = at(a, id)
+    if n.tag == .Ref { return n.n }
+    if n.tag == .Str && n.n > 0 { intern_text(mut a, id) } else { NONE }
+}
+
+priv fn name_args(mut p: Parser, list: u32, params: Range) -> u32 {
+    let args = at(p.lib.arena, list)
+    let base = p.lib.arena.stack.len()
+    for i in 0..args.n.to_u64() {
+        if params.from + i >= params.to { break }
+        p.lib.arena.stack.push(p.lib.params[params.from + i].key)
+        p.lib.arena.stack.push(p.lib.arena.kids[args.w + i])
+    }
+    end_obj(mut p.lib.arena, base)
+}
+
+priv fn check_args(mut p: Parser, name: u32, list: u32, def: CallDef) -> u32 {
+    let args = at(p.lib.arena, list)
+    let count = def.params.to - def.params.from
+    if args.n.to_u64() > count { report_excess(mut p, name, count, args.n.to_u64()) }
+    let named = name_args(mut p, list, def.params)
+    let bad = false
+    let before = p.issues.len()
+    for i in 0..count {
+        let param = p.lib.params[def.params.from + i]
+        let given = i < args.n.to_u64()
+        let value = if given { literal_value(mut p.lib.arena, kid(p.lib.arena, args.w + i)) } else { UNDEFINED }
+        if value == NONE { continue }
+        p.path.push(param.key.to_u64())
+        if value == NULL || value == UNDEFINED {
+            let nullable = given && p.lib.shapes[param.shape.to_u64()].nullable
+            if param.required && param.fallback == UNDEFINED && !nullable {
+                report_required(mut p, name, given, def.signature)
+                bad = true
+            }
+        } else {
+            let next = check(mut p, value, param.shape, name)
+            if next == INVALID { next = replacement(param.required, param.fallback) }
+            if next == INVALID { bad = true }
+            else if next != value { named = with_field(mut p.lib.arena, named, param.key, next) }
+        }
+        p.path.truncate(p.path.len() - 1)
+    }
+    // An action never runs with a value the model did not write, not even a default.
+    if bad || (def.action && p.issues.len() > before) { INVALID } else { named }
+}
+
+priv fn literal_value(mut a: Arena, id: u32) -> u32 {
+    let n = at(a, id)
+    match n.tag {
+        .Str | .Num | .Bool => id
+        .NullExpr | .Null => NULL
+        .Arr | .Obj => {
+            let base = a.stack.len()
+            let width: u64 = if n.tag == .Obj { 2 } else { 1 }
+            for i in 0..n.n.to_u64() * width {
+                let child = kid(a, n.w + i)
+                let v = if width == 2 && i % 2 == 0 { child } else { literal_value(mut a, child) }
+                if v == NONE { a.stack.truncate(base); return NONE }
+                a.stack.push(v)
+            }
+            if width == 1 { return end_arr(mut a, base) }
+            let i = base
+            while i < a.stack.len() { if is_proto(a, a.stack[i]) { a.stack[i + 1] = UNDEFINED }; i += 2 }
+            end_obj(mut a, base)
+        }
+        _ => NONE
+    }
+}
+
+priv fn flatten(mut a: Arena, id: u32, mut out: Vec<u32>) {
+    a.round += 1
+    while a.seen.len() < a.nodes.len() { a.seen.push(0) }
+    visit(mut a, id, mut out)
+}
+
+/// Shared parts are visited once.
+priv fn visit(mut a: Arena, id: u32, mut out: Vec<u32>) {
+    if a.seen[id.to_u64()] == a.round { return }
+    a.seen[id.to_u64()] = a.round
+    out.push(id)
+    let n = at(a, id)
+    match n.tag {
+        .Arr => for i in 0..n.n.to_u64() { visit(mut a, kid(a, n.w + i), mut out) }
+        .Obj => for i in 0..n.n.to_u64() { visit(mut a, kid(a, n.w + i * 2 + 1), mut out) }
+        .Cond => for i in 0..3u64 { visit(mut a, kid(a, n.w + i), mut out) }
+        .Call => visit(mut a, call_of(a, n).args, mut out)
+        .Binary | .Index => { visit(mut a, n.n, mut out); visit(mut a, n.w.to_u32(), mut out) }
+        .Member => visit(mut a, n.n, mut out)
+        .Unary | .Assign => visit(mut a, n.w.to_u32(), mut out)
+        _ => {}
+    }
+}
+
+priv fn plan_steps(a: Arena, id: u32) -> u32 {
+    if at(a, id).tag != .Obj { return NONE }
+    let steps = field(a, id, "steps")
+    if steps != NONE && at(a, steps).tag == .Arr { steps } else { NONE }
+}

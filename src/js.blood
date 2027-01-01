@@ -1,0 +1,192 @@
+/// JavaScript's number and text conversions, which OpenUI Lang expressions are defined by.
+namespace openui
+
+priv fn push_number(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() { out.push_str("NaN"); return }
+    if x == 0.0 { out.push_byte('0'); return }
+    if x.is_infinite() { out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" }); return }
+    if x.abs() < 9007199254740992.0 && x.trunc() == x { out.push_i64(x.to_i64()); return }
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    let b: [u8] = s
+    let digits: [u8; 32] = [0; 32]
+    let n: u64 = 0
+    let point: i64 = 0
+    let seen_point = false
+    let i: u64 = 0
+    if b[0] == '-' { out.push_byte('-'); i = 1 }
+    while i < b.len && b[i] != 'e' && b[i] != 'E' {
+        if b[i] == '.' { seen_point = true }
+        else if n == 0 && b[i] == '0' { if seen_point { point -= 1 } }
+        else {
+            if n < 32 { digits[n] = b[i]; n += 1 }
+            if !seen_point { point += 1 }
+        }
+        i += 1
+    }
+    if i < b.len {
+        i += 1
+        let negative = b[i] == '-'
+        if negative || b[i] == '+' { i += 1 }
+        let e: i64 = 0
+        while i < b.len { e = e * 10 + (b[i] - '0').to_i64(); i += 1 }
+        point += if negative { 0 - e } else { e }
+    }
+    while n > 1 && digits[n - 1] == '0' { n -= 1 }
+    let count = n.to_i64()
+    if point > 21 || point < -5 {
+        out.push_byte(digits[0])
+        if n > 1 { out.push_byte('.'); out.push_bytes(digits[1..n]) }
+        out.push_str(if point > 0 { "e+" } else { "e-" })
+        out.push_i64(if point > 0 { point - 1 } else { 1 - point })
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(0 - point).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits[0..n])
+    } else if count <= point {
+        out.push_bytes(digits[0..n])
+        for _ in 0..(point - count).to_u64() { out.push_byte('0') }
+    } else {
+        out.push_bytes(digits[0..point.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(digits[point.to_u64()..n])
+    }
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_letter(c: u8) -> bool { let l = c | 32; (l >= 'a' && l <= 'z') || c == '_' }
+
+@inline
+priv fn is_word(c: u8) -> bool { is_letter(c) || is_digit(c) }
+
+@inline
+priv fn space_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == ' ' || (c >= '\t' && c <= '\r') { return 1 }
+    if c < 128 { 0 } else { wide_space_len(s, i) }
+}
+
+@cold
+priv fn wide_space_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == 0xc2 { return if i + 1 < s.len && s[i + 1] == 0xa0 { 2 } else { 0 } }
+    if i + 2 >= s.len { return 0 }
+    let y = s[i + 1]
+    let z = s[i + 2]
+    let hit = (c == 0xe2 && y == 0x80 && (z <= 0x8a || z == 0xa8 || z == 0xa9 || z == 0xaf))
+        || (c == 0xe2 && y == 0x81 && z == 0x9f) || (c == 0xe1 && y == 0x9a && z == 0x80)
+        || (c == 0xe3 && y == 0x80 && z == 0x80) || (c == 0xef && y == 0xbb && z == 0xbf)
+    if hit { 3 } else { 0 }
+}
+
+priv fn skip_space(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len {
+        let n = space_len(s, i)
+        if n == 0 { break }
+        i += n
+    }
+    i
+}
+
+priv fn trim_end(s: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from {
+        let c = s[end - 1]
+        if c < 128 {
+            if space_len(s, end - 1) == 0 { break }
+            end -= 1
+        } else if end - from >= 2 && space_len(s, end - 2) == 2 { end -= 2 }
+        else if end - from >= 3 && space_len(s, end - 3) == 3 { end -= 3 }
+        else { break }
+    }
+    end
+}
+
+priv fn parse_number(all: [u8]) -> f64 {
+    let from = skip_space(all, 0)
+    let s = all[from..trim_end(all, from, all.len)]
+    if s.len == 0 { return 0.0 }
+    if s.len > 2 && s[0] == '0' {
+        let radix: u64 = match s[1] | 32 { 'x' => 16, 'o' => 8, 'b' => 2, _ => 0 }
+        if radix != 0 {
+            let n = 0.0
+            for c in s[2..] {
+                let d: u64 = if is_digit(c) { (c - '0').to_u64() }
+                    else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u64() + 10 }
+                    else { 99 }
+                if d >= radix { return std.f64.NAN }
+                n = n * radix.to_f64() + d.to_f64()
+            }
+            return n
+        }
+    }
+    if same_bytes(s, "Infinity") || same_bytes(s, "+Infinity") { return std.f64.INFINITY }
+    if same_bytes(s, "-Infinity") { return std.f64.NEG_INFINITY }
+    let end = decimal_end(s)
+    if end == 0 || end != s.len { return std.f64.NAN }
+    read_decimal(s)
+}
+
+priv fn decimal_end(s: [u8]) -> u64 {
+    let i: u64 = if s.len > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    let from = i
+    while i < s.len && is_digit(s[i]) { i += 1 }
+    let whole = i - from
+    let part: u64 = 0
+    if i < s.len && s[i] == '.' {
+        let j = i + 1
+        while j < s.len && is_digit(s[j]) { j += 1 }
+        part = j - i - 1
+        if whole + part > 0 { i = j }
+    }
+    if whole + part == 0 { return 0 }
+    if i < s.len && (s[i] | 32) == 'e' {
+        let j = i + 1
+        if j < s.len && (s[j] == '-' || s[j] == '+') { j += 1 }
+        if j < s.len && is_digit(s[j]) {
+            while j < s.len && is_digit(s[j]) { j += 1 }
+            i = j
+        }
+    }
+    i
+}
+
+@inline
+priv fn read_decimal(s: [u8]) -> f64 {
+    if s.len <= 15 {
+        let n: u64 = 0
+        let plain = true
+        for c in s {
+            if !is_digit(c) { plain = false; break }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if plain { return n.to_f64() }
+    }
+    read_general(s)
+}
+
+priv fn read_general(s: [u8]) -> f64 {
+    let direct = s[if s[0] == '+' { 1 } else { 0 }..]
+    let x = std.num.parse_f64_bytes(direct) ?? std.f64.NAN
+    if !x.is_nan() { return x }
+    let b = std.bytes.Bytes.with_capacity(s.len + 2)
+    for i in 0..direct.len {
+        let c = direct[i]
+        if c == '.' && (i == 0 || !is_digit(direct[i - 1])) { b.push_byte('0') }
+        b.push_byte(c)
+        if c == '.' && (i + 1 == direct.len || !is_digit(direct[i + 1])) { b.push_byte('0') }
+    }
+    std.num.parse_f64_bytes(b) ?? std.f64.NAN
+}
+
+priv fn utf16_len(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in s {
+        if c < 0x80 || c >= 0xc0 { n += if c >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}

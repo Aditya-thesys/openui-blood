@@ -1,0 +1,332 @@
+/// Source cleanup before lexing: markdown fences, comments, outer white space, and the closers a
+/// half-streamed program is missing.
+namespace openui
+
+@derive(Copy)
+priv struct Range { priv from: u64, priv to: u64 }
+
+priv struct Cleaner {
+    priv out: std.bytes.Bytes
+    priv range: Range
+    priv fenced: std.bytes.Bytes
+    priv blocks: Vec<Range>
+    priv outside: std.bytes.Bytes
+    priv fences: bool
+    priv lines: LineState
+    priv stripped: StripState
+}
+
+/// How far the split into fenced code and the rest has come.
+@derive(Copy)
+priv struct LineState {
+    priv at: u64 = 0
+    priv inside: bool = false
+    priv script: bool = false
+    priv open: bool = false
+    priv depth: u64 = 0
+    priv block: u64 = 0
+    priv first_line: bool = true
+    priv first_outside: bool = true
+    priv unfenced: bool = false
+    priv fenced: u64 = 0
+    priv outside: u64 = 0
+    priv blocks: u64 = 0
+}
+
+@derive(Copy)
+priv struct StripState {
+    priv source: StripSource = .Raw
+    priv from: u64 = 0
+    priv to: u64 = 0
+    priv stripper: Stripper = Stripper {}
+}
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum StripSource { Raw, Fenced, Outside }
+
+priv fn cleaner_new() -> Cleaner {
+    Cleaner {
+        out: std.bytes.Bytes.new(), range: Range { from: 0, to: 0 }, fenced: std.bytes.Bytes.new(),
+        blocks: [], outside: std.bytes.Bytes.new(), fences: false, lines: LineState {}, stripped: StripState {}
+    }
+}
+
+priv fn clean(mut c: Cleaner, source: [u8]) { clean_more(mut c, source, 0) }
+
+/// Clean `source`, of which the first `known` bytes are as they were in the last call. Only what is
+/// new, and the line it continues, is looked at.
+priv fn clean_more(mut c: Cleaner, source: [u8], known: u64) {
+    if known == 0 {
+        c.fences = false
+        c.lines = LineState {}
+        c.stripped = StripState {}
+    }
+    c.fences = c.fences || has_ticks(source[if known > 2 { known - 2 } else { 0 }..])
+    let from: StripSource = if !c.fences { .Raw } else if split_fences(mut c, source) { .Fenced } else { .Outside }
+    if c.stripped.source != from { c.stripped = StripState { source: from } }
+    match from {
+        .Raw => strip_more(mut c.out, mut c.stripped, source, source.len)
+        .Fenced => strip_more(mut c.out, mut c.stripped, c.fenced, c.lines.fenced)
+        .Outside => strip_more(mut c.out, mut c.stripped, c.outside, c.lines.outside)
+    }
+    let start = skip_space(c.out, 0)
+    c.range = Range { from: start, to: trim_end(c.out, start, c.out.len()) }
+}
+
+priv fn strip_more(mut out: std.bytes.Bytes, mut s: StripState, text: [u8], settled: u64) {
+    out.truncate(s.to)
+    strip_comments(mut out, text[s.from..settled], mut s.stripper)
+    s.from = settled
+    s.to = out.len()
+    let rest = s.stripper
+    strip_comments(mut out, text[settled..], mut rest)
+}
+
+priv fn split_fences(mut c: Cleaner, all: [u8]) -> bool {
+    let input = all[0..trim_end(all, 0, all.len)]
+    let s = c.lines
+    c.fenced.truncate(s.fenced)
+    c.outside.truncate(s.outside)
+    c.blocks.truncate(s.blocks)
+    if s.at == 0 { s.at = skip_space(input, 0) }
+    while s.at <= input.len {
+        let end = line_end(input, s.at)
+        if end == input.len {
+            s.fenced = c.fenced.len()
+            s.outside = c.outside.len()
+            s.blocks = c.blocks.len()
+            c.lines = s
+        }
+        split_line(mut c, mut s, input[s.at..end])
+        s.at = end + 1
+    }
+    if s.inside && !s.script { c.blocks.push(Range { from: s.block, to: c.fenced.len() }) }
+    let blank = true
+    for b in c.blocks {
+        let body = c.fenced.view_range(b.from, b.to)
+        if starts_program(body) { return true }
+        blank = blank && skip_space(body, 0) == body.len
+    }
+    !(s.unfenced || blank)
+}
+
+priv fn split_line(mut c: Cleaner, mut s: LineState, line: [u8]) {
+    let fence = if s.open { NO_FENCE } else { read_fence(line) }
+    if !fence.hit {
+        if s.script { return }
+        let statement = starts_statement(line, 0)
+        if s.inside {
+            if !s.first_line { c.fenced.push_byte('\n') }
+            s.first_line = false
+            c.fenced.push_bytes(line)
+        } else {
+            if !s.first_outside { c.outside.push_byte('\n') }
+            s.first_outside = false
+            c.outside.push_bytes(line)
+            s.unfenced = s.unfenced || statement
+        }
+        // Inside a fence every line can open a string; outside, only a statement and the lines
+        // that continue it, so a quote in prose is harmless.
+        if s.open || s.depth > 0 || s.inside || statement { track_strings(mut s, line) }
+        return
+    }
+    s.depth = 0
+    if s.inside {
+        if !s.script { c.blocks.push(Range { from: s.block, to: c.fenced.len() }) }
+        s.inside = false
+        s.script = false
+        return
+    }
+    let tag = line[fence.tag.from..fence.tag.to]
+    let rest = line[fence.rest.from..fence.rest.to]
+    if has_ticks(rest) { return }
+    s.inside = true
+    s.first_line = true
+    s.script = is_script_tag(tag)
+    if s.script { return }
+    if !c.blocks.is_empty() { c.fenced.push_byte('\n') }
+    s.block = c.fenced.len()
+    if starts_statement(rest, 0) {
+        c.fenced.push_bytes(rest)
+        s.first_line = false
+    } else if tag.len > 0 && rest.len > 0 && rest[0] == '=' && (rest.len == 1 || rest[1] != '=') {
+        c.fenced.push_bytes(tag)
+        c.fenced.push_byte(' ')
+        c.fenced.push_bytes(rest)
+        s.first_line = false
+    }
+}
+
+priv fn track_strings(mut s: LineState, line: [u8]) {
+    let i: u64 = 0
+    while i < line.len {
+        if s.open {
+            i = plain_end(line, i, '"')
+            if i >= line.len { return }
+            if line[i] == '\\' { i += 1 } else if line[i] == '"' { s.open = false }
+        } else {
+            match line[i] {
+                '"' => s.open = true
+                '(' | '[' | '{' => s.depth += 1
+                ')' | ']' | '}' => if s.depth > 0 { s.depth -= 1 }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+}
+
+@derive(Copy)
+priv struct Fence { priv hit: bool, priv tag: Range, priv rest: Range }
+
+priv const NO_FENCE: Fence = Fence { hit: false, tag: Range { from: 0, to: 0 }, rest: Range { from: 0, to: 0 } }
+
+priv fn read_fence(line: [u8]) -> Fence {
+    let i = skip_blank(line, 0)
+    if i + 3 > line.len || line[i] != '`' || line[i + 1] != '`' || line[i + 2] != '`' { return NO_FENCE }
+    i = skip_blank(line, i + 3)
+    let tag = i
+    while i < line.len && (is_word(line[i]) || line[i] == '.' || line[i] == '+' || line[i] == '-') { i += 1 }
+    let tag_end = i
+    i = skip_blank(line, i)
+    let end = if line.len > i && line[line.len - 1] == '\r' { line.len - 1 } else { line.len }
+    while end > i && (line[end - 1] == ' ' || line[end - 1] == '\t') { end -= 1 }
+    for j in i..end {
+        // JavaScript's `.` stops at these line terminators.
+        if line[j] == '\r' || (line[j] == 0xe2 && j + 2 < end && line[j + 1] == 0x80 && (line[j + 2] | 1) == 0xa9) { return NO_FENCE }
+    }
+    Fence { hit: true, tag: Range { from: tag, to: tag_end }, rest: Range { from: i, to: end } }
+}
+
+priv fn is_script_tag(s: [u8]) -> bool {
+    let name: [u8; 9] = b"openui-js"
+    if s.len != 9 { return false }
+    for i in 0..9u64 { if s[i] != name[i] && (s[i] | 32) != name[i] { return false } }
+    true
+}
+
+@inline
+priv fn has_ticks(s: [u8]) -> bool { s.find(0, s.len, "```") < s.len }
+
+@inline
+priv fn skip_blank(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn starts_statement(s: [u8], from: u64) -> bool {
+    let i = skip_space(s, from)
+    if i < s.len && s[i] == '$' { i += 1 }
+    if i >= s.len || !is_letter(s[i]) { return false }
+    while i < s.len && is_word(s[i]) { i += 1 }
+    i = skip_space(s, i)
+    i < s.len && s[i] == '=' && (i + 1 == s.len || s[i + 1] != '=')
+}
+
+priv fn starts_program(s: [u8]) -> bool {
+    let at: u64 = 0
+    loop {
+        let i = skip_space(s, at)
+        let comment = i < s.len && (s[i] == '#' || (s[i] == '/' && i + 1 < s.len && s[i + 1] == '/'))
+        if !comment { break }
+        let end = line_end(s, i)
+        if end == s.len { break }
+        at = end + 1
+    }
+    starts_statement(s, at)
+}
+
+@inline
+priv fn line_end(s: [u8], from: u64) -> u64 { s.find_byte(from, s.len, '\n') }
+
+@derive(Copy)
+priv struct Stripper {
+    priv quote: u8 = 0
+    priv escaped: bool = false
+    priv comment: bool = false
+    priv slash: bool = false
+}
+
+priv fn strip_comments(mut out: std.bytes.Bytes, input: [u8], mut s: Stripper) {
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < input.len {
+        if s.comment {
+            i = line_end(input, i)
+            copied = i
+            if i == input.len { return }
+            s.comment = false
+        }
+        if s.quote != 0 {
+            if s.escaped {
+                // A backslash does not escape a line break.
+                s.escaped = false
+                i += 1
+                continue
+            }
+            i = plain_end(input, i, s.quote)
+            if i == input.len { break }
+            if input[i] == s.quote { s.quote = 0 } else if input[i] == '\\' { s.escaped = true }
+            i += 1
+            continue
+        }
+        let c = input[i]
+        let after_slash = s.slash
+        s.slash = c == '/'
+        if c == '"' || c == '\'' { s.quote = c }
+        else if c == '#' || (c == '/' && after_slash) {
+            out.push_bytes(input[copied..i])
+            if c == '/' { out.truncate(out.len() - 1) }
+            let line = out.len()
+            while line > 0 && out.byte(line - 1) != '\n' { line -= 1 }
+            let end = trim_end(out, line, out.len())
+            out.truncate(end)
+            copied = i
+            s.comment = true
+            s.slash = false
+        }
+        i += 1
+    }
+    if !s.comment { out.push_bytes(input[copied..]) }
+}
+
+priv fn auto_close(mut out: std.bytes.Bytes, text: [u8], mut open: Vec<u8>) -> bool {
+    open.clear()
+    let quote: u8 = 0
+    let escaped = false
+    let i: u64 = 0
+    while i < text.len {
+        if quote != 0 {
+            i = plain_end(text, i, quote)
+            if i == text.len { break }
+            if text[i] == '\\' {
+                escaped = i + 1 == text.len
+                i += 1
+            } else if text[i] == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        let c = text[i]
+        i += 1
+        match c {
+            '"' | '\'' => quote = c
+            '(' => open.push(')')
+            '[' => open.push(']')
+            '{' => open.push('}')
+            ')' | ']' | '}' => {
+                let n = open.len()
+                if n > 0 && open[n - 1] == c { open.truncate(n - 1) }
+            }
+            _ => {}
+        }
+    }
+    if quote == 0 && open.is_empty() { return false }
+    if quote != 0 {
+        if escaped { out.push_byte('\\') }
+        out.push_byte(quote)
+    }
+    while (try open.pop()).ok() is .Some(c) { out.push_byte(c) }
+    true
+}

@@ -1,0 +1,367 @@
+/// Storage for one parser: programs, values and results as flat, reusable buffers.
+namespace openui
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum Tag {
+    Undefined
+    Null
+    Bool
+    Num
+    Str
+    Arr
+    Obj
+    Element
+    Binding
+    NullExpr
+    Call
+    Ref
+    Hole
+    State
+    Source
+    Binary
+    Unary
+    Cond
+    Member
+    Index
+    Assign
+}
+
+/// | tag | `op` | `n` | `w` |
+/// |---|---|---|---|
+/// | `Bool` | | | 0 or 1 |
+/// | `Num` | | | `f64` bits |
+/// | `Str` | | length | offset in `text` |
+/// | `Arr` | see [[is_dynamic]] | items | first item in `kids` |
+/// | `Obj` | the same | pairs | first key in `kids`; keys and values alternate |
+/// | `Element`, `Call` | | | index in `elements` / `calls` |
+/// | `Ref`, `Hole`, `State` | | name | |
+/// | `Source` | 1: mutation | name | |
+/// | `Binding`, `Assign` | | state name | expression |
+/// | `Binary` | operator | left | right |
+/// | `Unary` | operator | | operand |
+/// | `Cond` | | | three ids in `kids` |
+/// | `Member`, `Index` | | object | field text / index |
+@derive(Copy)
+priv struct Node {
+    priv tag: Tag
+    priv op: u8
+    priv n: u32
+    priv w: u64
+}
+
+@derive(Copy)
+priv struct ElementData {
+    priv kind: u32
+    priv props: u32
+    priv statement: u32
+    priv origin: Origin
+    priv dynamic: bool
+}
+
+@derive(Copy)
+priv struct CallData {
+    priv name: u32
+    priv args: u32
+    priv named: u32
+    priv origin: Origin
+    priv custom: bool
+}
+
+@derive(Copy)
+priv struct Origin {
+    priv statement: u32
+    priv nth: u32
+}
+
+@derive(Copy)
+priv struct Name {
+    priv at: u64
+    priv len: u32
+    priv hash: u32
+    priv node: u32
+}
+
+@derive(Copy)
+priv struct Mark {
+    priv text: u64
+    priv nodes: u64
+    priv kids: u64
+    priv elements: u64
+    priv calls: u64
+    priv names: u64
+}
+
+priv struct Arena {
+    priv text: std.bytes.Bytes
+    priv nodes: Vec<Node>
+    priv kids: Vec<u32>
+    priv elements: Vec<ElementData>
+    priv calls: Vec<CallData>
+    priv names: Vec<Name>
+    priv slots: Vec<u32>
+    priv stack: Vec<u32>
+    priv partial: bool
+    priv seen: Vec<u32>
+    priv round: u32
+    priv table: Vec<u32>
+}
+
+priv const NONE: u32 = 0xffff_ffff
+priv const UNDEFINED: u32 = 0
+priv const NULL: u32 = 1
+priv const FALSE: u32 = 2
+priv const TRUE: u32 = 3
+priv const NULL_EXPR: u32 = 4
+priv const EMPTY_TEXT: u32 = 5
+priv const NO_ORIGIN: Origin = Origin { statement: 0xffff_ffff, nth: 0xffff_ffff }
+
+priv fn arena_new() -> Arena {
+    let a = Arena {
+        text: std.bytes.Bytes.new(), nodes: [], kids: [], elements: [], calls: [], names: [],
+        slots: Vec.filled(256, 0), stack: [], partial: false, seen: [], round: 0, table: []
+    }
+    a.nodes.push(Node { tag: .Undefined, op: 0, n: 0, w: 0 })
+    a.nodes.push(Node { tag: .Null, op: 0, n: 0, w: 0 })
+    a.nodes.push(Node { tag: .Bool, op: 0, n: 0, w: 0 })
+    a.nodes.push(Node { tag: .Bool, op: 0, n: 0, w: 1 })
+    a.nodes.push(Node { tag: .NullExpr, op: 0, n: 0, w: 0 })
+    a.nodes.push(Node { tag: .Str, op: 0, n: 0, w: 0 })
+    a
+}
+
+priv fn arena_mark(a: Arena) -> Mark {
+    Mark {
+        text: a.text.len(), nodes: a.nodes.len(), kids: a.kids.len(), elements: a.elements.len(),
+        calls: a.calls.len(), names: a.names.len()
+    }
+}
+
+priv fn arena_rewind(mut a: Arena, m: Mark) {
+    // Newest first, so each probe chain is as it was when the name was added.
+    let i = a.names.len()
+    while i > m.names {
+        i -= 1
+        let at = name_slot(a, i)
+        a.slots[at] = 0
+    }
+    a.names.truncate(m.names)
+    a.text.truncate(m.text)
+    a.nodes.truncate(m.nodes)
+    a.kids.truncate(m.kids)
+    a.elements.truncate(m.elements)
+    a.calls.truncate(m.calls)
+    a.stack.clear()
+}
+
+priv fn name_slot(a: Arena, index: u64) -> u64 {
+    let mask = a.slots.len() - 1
+    let at = a.names[index].hash.to_u64() & mask
+    while a.slots[at].to_u64() != index + 1 { at = (at + 1) & mask }
+    at
+}
+
+@inline
+priv fn add(mut a: Arena, tag: Tag, op: u8, n: u32, w: u64) -> u32 {
+    let id = a.nodes.len().to_u32()
+    a.nodes.push(Node { tag, op, n, w })
+    id
+}
+
+@inline
+priv fn at(a: Arena, id: u32) -> Node { a.nodes[id.to_u64()] }
+
+@inline
+priv fn kid(a: Arena, i: u64) -> u32 { a.kids[i] }
+
+@inline
+priv fn add_num(mut a: Arena, x: f64) -> u32 { add(mut a, .Num, 0, 0, x.to_bits()) }
+
+@inline
+priv fn bool_id(b: bool) -> u32 { if b { TRUE } else { FALSE } }
+
+@inline
+priv fn num_of(n: Node) -> f64 { std.f64.from_bits(n.w) }
+
+@inline
+priv fn text_of(a: Arena, id: u32) -> [u8] {
+    let n = at(a, id)
+    a.text.view_range(n.w, n.w + n.n.to_u64())
+}
+
+priv fn add_text(mut a: Arena, s: [u8]) -> u32 {
+    let from = a.text.len()
+    a.text.push_bytes(s)
+    add(mut a, .Str, 0, s.len.to_u32(), from)
+}
+
+@inline
+priv fn end_text(mut a: Arena, from: u64) -> u32 {
+    let len = a.text.len() - from
+    add(mut a, .Str, 0, len.to_u32(), from)
+}
+
+@inline
+priv fn end_list(mut a: Arena, base: u64) -> u64 {
+    let from = a.kids.len()
+    for i in base..a.stack.len() { a.kids.push(a.stack[i]) }
+    a.stack.truncate(base)
+    from
+}
+
+priv fn end_arr(mut a: Arena, base: u64) -> u32 {
+    let n = a.stack.len() - base
+    let from = end_list(mut a, base)
+    add(mut a, .Arr, 0, n.to_u32(), from)
+}
+
+priv fn end_obj(mut a: Arena, base: u64) -> u32 {
+    let top = a.stack.len()
+    let wide = top - base > 64
+    if wide { clear_table(mut a, (top - base) / 2) }
+    let out = base
+    let i = base
+    let numeric = false
+    while i < top {
+        let key = a.stack[i]
+        let value = a.stack[i + 1]
+        let hit = base
+        if wide { hit = table_find(mut a, base, out, key) }
+        else { while hit < out && !same_text(a, a.stack[hit], key) { hit += 2 } }
+        if hit == out {
+            a.stack[out] = key
+            out += 2
+            numeric = numeric || index_key(text_of(a, key)) != std.u64.MAX
+        }
+        a.stack[hit + 1] = value
+        i += 2
+    }
+    a.stack.truncate(out)
+    if numeric { sort_index_keys(mut a, base) }
+    let n = (out - base) / 2
+    let from = end_list(mut a, base)
+    add(mut a, .Obj, 0, n.to_u32(), from)
+}
+
+priv fn clear_table(mut a: Arena, n: u64) {
+    let size: u64 = 128
+    while size < n * 2 { size *= 2 }
+    a.table.clear()
+    for _ in 0..size { a.table.push(0) }
+}
+
+priv fn table_find(mut a: Arena, base: u64, next: u64, key: u32) -> u64 {
+    let mask = a.table.len() - 1
+    let i = hash_name(text_of(a, key)).to_u64() & mask
+    while a.table[i] != 0 {
+        let pair = base + (a.table[i].to_u64() - 1) * 2
+        if same_text(a, a.stack[pair], key) { return pair }
+        i = (i + 1) & mask
+    }
+    a.table[i] = ((next - base) / 2 + 1).to_u32()
+    next
+}
+
+priv fn index_key(s: [u8]) -> u64 {
+    if s.len == 0 || s.len > 10 || (s[0] == '0' && s.len > 1) { return std.u64.MAX }
+    let n: u64 = 0
+    for c in s {
+        if c < '0' || c > '9' { return std.u64.MAX }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < 0xffff_ffff { n } else { std.u64.MAX }
+}
+
+@derive(Copy)
+priv struct RankedPair { priv rank: u64, priv key: u32, priv value: u32 }
+
+@cold
+priv fn sort_index_keys(mut a: Arena, base: u64) {
+    let pairs: Vec<RankedPair> = []
+    let i = base
+    while i < a.stack.len() {
+        pairs.push(RankedPair { rank: index_key(text_of(a, a.stack[i])), key: a.stack[i], value: a.stack[i + 1] })
+        i += 2
+    }
+    pairs.sort_by { x, y => x.rank.cmp(y.rank) }
+    a.stack.truncate(base)
+    for p in pairs {
+        a.stack.push(p.key)
+        a.stack.push(p.value)
+    }
+}
+
+@inline
+priv fn same_bytes(x: [u8], y: [u8]) -> bool { x.len == y.len && std.slice.eq(x, y) }
+
+@inline
+priv fn same_text(a: Arena, x: u32, y: u32) -> bool { x == y || same_bytes(text_of(a, x), text_of(a, y)) }
+
+priv fn field(a: Arena, obj: u32, key: [u8]) -> u32 {
+    let o = at(a, obj)
+    if o.tag != .Obj { return NONE }
+    for i in 0..o.n.to_u64() {
+        if same_bytes(text_of(a, kid(a, o.w + i * 2)), key) { return kid(a, o.w + i * 2 + 1) }
+    }
+    NONE
+}
+
+@inline
+priv fn field_id(a: Arena, obj: u32, key: u32) -> u32 {
+    let o = at(a, obj)
+    if o.tag != .Obj { return NONE }
+    for i in 0..o.n.to_u64() {
+        if same_text(a, kid(a, o.w + i * 2), key) { return kid(a, o.w + i * 2 + 1) }
+    }
+    NONE
+}
+
+@overflow(wrap)
+priv fn hash_name(s: [u8]) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    for c in s { h = (h ^ c.to_u32()) * 0x0100_0193 }
+    h ^ (h >> 15)
+}
+
+priv fn intern(mut a: Arena, s: [u8]) -> u32 {
+    let hash = hash_name(s)
+    let mask = a.slots.len() - 1
+    let i = hash.to_u64() & mask
+    while a.slots[i] != 0 {
+        let index = a.slots[i] - 1
+        let name = a.names[index.to_u64()]
+        if name.hash == hash && same_bytes(a.text.view_range(name.at, name.at + name.len.to_u64()), s) {
+            return index
+        }
+        i = (i + 1) & mask
+    }
+    let node = add_text(mut a, s)
+    let index = a.names.len()
+    a.names.push(Name { at: at(a, node).w, len: s.len.to_u32(), hash, node })
+    a.slots[i] = index.to_u32() + 1
+    if a.names.len() * 2 > a.slots.len() { grow_slots(mut a) }
+    index.to_u32()
+}
+
+@cold
+priv fn grow_slots(mut a: Arena) {
+    let size = a.slots.len() * 2
+    a.slots = Vec.filled(size, 0)
+    for i in 0..a.names.len() {
+        let j = a.names[i].hash.to_u64() & (size - 1)
+        while a.slots[j] != 0 { j = (j + 1) & (size - 1) }
+        a.slots[j] = i.to_u32() + 1
+    }
+}
+
+@inline
+priv fn name_text(a: Arena, name: u32) -> u32 { a.names[name.to_u64()].node }
+
+@inline
+priv fn is_expr(t: Tag) -> bool {
+    match t {
+        .Undefined | .Null | .Bool | .Num | .Str | .Arr | .Obj | .Element | .Binding => false
+        _ => true
+    }
+}
+

@@ -1,0 +1,336 @@
+/// Evaluate expressions against state, as JavaScript would.
+namespace openui
+
+/// Deeper or longer evaluation stops, and the prop keeps its unevaluated value.
+priv const MAX_EVAL: u32 = 2048
+priv const MAX_WORK: u64 = 4_000_000
+
+@derive(Copy)
+priv struct StateValue { priv name: u32, priv value: u32 }
+
+@inline
+priv fn non_null(v: u32) -> u32 { if v == UNDEFINED { NULL } else { v } }
+
+priv fn eval(mut p: Parser, id: u32) -> u32 {
+    let n = at(p.lib.arena, id)
+    match n.tag {
+        .Num | .Str | .Bool | .Null | .Undefined | .Element | .Binding => return id
+        .NullExpr | .Hole => return NULL
+        .State => return state_value(p, n.n)
+        _ => {}
+    }
+    if !may_go_on(mut p) { return NULL }
+    p.depth += 1
+    let v = match n.tag {
+        .Arr => {
+            let base = p.lib.arena.stack.len()
+            for i in 0..n.n.to_u64() {
+                let item = eval(mut p, kid(p.lib.arena, n.w + i))
+                p.lib.arena.stack.push(item)
+            }
+            end_arr(mut p.lib.arena, base)
+        }
+        .Obj => {
+            let base = p.lib.arena.stack.len()
+            for i in 0..n.n.to_u64() {
+                let item = eval(mut p, kid(p.lib.arena, n.w + i * 2 + 1))
+                let key = kid(p.lib.arena, n.w + i * 2)
+                p.lib.arena.stack.push(key)
+                p.lib.arena.stack.push(item)
+            }
+            end_obj(mut p.lib.arena, base)
+        }
+        .Call => eval_call(mut p, call_of(p.lib.arena, n))
+        .Binary => eval_binary(mut p, n)
+        .Unary => {
+            let x = eval(mut p, n.w.to_u32())
+            if n.op == OP_NOT { bool_id(!truthy(p.lib.arena, x)) }
+            else { let y = 0.0 - to_num(p.lib.arena, x); add_num(mut p.lib.arena, y) }
+        }
+        .Cond => {
+            let x = eval(mut p, kid(p.lib.arena, n.w))
+            eval(mut p, kid(p.lib.arena, n.w + if truthy(p.lib.arena, x) { 1 } else { 2 }))
+        }
+        .Member => {
+            let x = eval(mut p, n.n)
+            member(mut p.lib.arena, x, n.w.to_u32())
+        }
+        .Index => {
+            let x = eval(mut p, n.n)
+            let i = eval(mut p, n.w.to_u32())
+            element_at(mut p.lib.arena, x, i)
+        }
+        .Assign => add(mut p.lib.arena, .Binding, 0, n.n, n.w)
+        _ => NULL
+    }
+    p.depth -= 1
+    v
+}
+
+@inline
+priv fn may_go_on(mut p: Parser) -> bool {
+    p.work += 1
+    p.depth <= MAX_EVAL && p.work <= MAX_WORK
+}
+
+@inline
+priv fn is_nullish(v: u32) -> bool { v == NULL || v == UNDEFINED }
+
+priv fn member(mut a: Arena, x: u32, key: u32) -> u32 {
+    if is_nullish(x) { return NULL }
+    let n = at(a, x)
+    if n.tag != .Arr { return property(mut a, x, key) }
+    if same_bytes(text_of(a, key), "length") { return add_num(mut a, n.n.to_f64()) }
+    let base = a.stack.len()
+    for i in 0..n.n.to_u64() {
+        let item = kid(a, n.w + i)
+        let v = if is_nullish(item) { NULL } else { non_null(property(mut a, item, key)) }
+        a.stack.push(v)
+    }
+    end_arr(mut a, base)
+}
+
+priv fn element_at(mut a: Arena, x: u32, i: u32) -> u32 {
+    if is_nullish(x) || is_nullish(i) { return NULL }
+    let n = at(a, x)
+    if n.tag == .Arr {
+        let at_index = to_num(a, i)
+        if at_index < 0.0 || at_index >= n.n.to_f64() || at_index.trunc() != at_index { return UNDEFINED }
+        return kid(a, n.w + at_index.to_u64())
+    }
+    let from = a.text.len()
+    push_string(mut a, i)
+    let key = end_text(mut a, from)
+    property(mut a, x, key)
+}
+
+priv fn property(mut a: Arena, x: u32, key: u32) -> u32 {
+    let n = at(a, x)
+    match n.tag {
+        .Obj => {
+            let v = field_id(a, x, key)
+            if v == NONE { UNDEFINED } else { v }
+        }
+        .Arr => {
+            if same_bytes(text_of(a, key), "length") { return add_num(mut a, n.n.to_f64()) }
+            let i = index_key(text_of(a, key))
+            if i < n.n.to_u64() { kid(a, n.w + i) } else { UNDEFINED }
+        }
+        .Str => {
+            if same_bytes(text_of(a, key), "length") {
+                let len = utf16_len(text_of(a, x))
+                return add_num(mut a, len.to_f64())
+            }
+            let i = index_key(text_of(a, key))
+            if i == std.u64.MAX { UNDEFINED } else { unit_at(mut a, x, i) }
+        }
+        _ => UNDEFINED
+    }
+}
+
+priv fn unit_at(mut a: Arena, x: u32, index: u64) -> u32 {
+    let s = text_of(a, x)
+    let units: u64 = 0
+    let i: u64 = 0
+    let c: u32 = 0
+    let width: u64 = 0
+    while i < s.len {
+        let b = s[i]
+        let size: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        width = if size == 4 { 2 } else { 1 }
+        if units + width > index {
+            c = if size == 1 { b.to_u32() } else { (b & (0x7f >> size.to_u8())).to_u32() }
+            for j in 1..size { c = (c << 6) | (s[i + j] & 63).to_u32() }
+            break
+        }
+        units += width
+        i += size
+    }
+    if i >= s.len { return UNDEFINED }
+    let from = a.text.len()
+    if width == 2 {
+        let v = c - 0x1_0000
+        push_unit(mut a.text, from, if index == units { 0xd800 + (v >> 10) } else { 0xdc00 + (v & 1023) })
+    } else { push_unit(mut a.text, from, c) }
+    end_text(mut a, from)
+}
+
+priv fn eval_binary(mut p: Parser, n: Node) -> u32 {
+    let x = eval(mut p, n.n)
+    if n.op == OP_AND { return if truthy(p.lib.arena, x) { eval(mut p, n.w.to_u32()) } else { x } }
+    if n.op == OP_OR { return if truthy(p.lib.arena, x) { x } else { eval(mut p, n.w.to_u32()) } }
+    let y = eval(mut p, n.w.to_u32())
+    match n.op {
+        OP_EQ => return bool_id(loose_equal(mut p.lib.arena, x, y))
+        OP_NE => return bool_id(!loose_equal(mut p.lib.arena, x, y))
+        OP_ADD => {
+            if at(p.lib.arena, x).tag == .Str || at(p.lib.arena, y).tag == .Str {
+                let from = p.lib.arena.text.len()
+                if !is_nullish(x) { push_string(mut p.lib.arena, x) }
+                if !is_nullish(y) { push_string(mut p.lib.arena, y) }
+                return end_text(mut p.lib.arena, from)
+            }
+        }
+        _ => {}
+    }
+    let l = to_num(p.lib.arena, x)
+    let r = to_num(p.lib.arena, y)
+    let v = match n.op {
+        OP_GT => return bool_id(l > r)
+        OP_LT => return bool_id(l < r)
+        OP_GE => return bool_id(l >= r)
+        OP_LE => return bool_id(l <= r)
+        OP_ADD => l + r
+        OP_SUB => l - r
+        OP_MUL => l * r
+        // Division by zero is 0 in OpenUI Lang.
+        OP_DIV => if r == 0.0 { 0.0 } else { l / r }
+        _ => if r == 0.0 { 0.0 } else { l % r }
+    }
+    add_num(mut p.lib.arena, v)
+}
+
+priv fn truthy(a: Arena, id: u32) -> bool {
+    let n = at(a, id)
+    match n.tag {
+        .Undefined | .Null | .NullExpr => false
+        .Bool => n.w == 1
+        .Num => { let x = num_of(n); x != 0.0 && !x.is_nan() }
+        .Str => n.n > 0
+        _ => true
+    }
+}
+
+priv fn to_num(a: Arena, id: u32) -> f64 {
+    let n = at(a, id)
+    match n.tag {
+        .Num => num_of(n)
+        .Bool => if n.w == 1 { 1.0 } else { 0.0 }
+        .Str => { let x = parse_number(text_of(a, id)); if x.is_nan() { 0.0 } else { x } }
+        _ => 0.0
+    }
+}
+
+priv fn push_string(mut a: Arena, id: u32) {
+    let n = at(a, id)
+    match n.tag {
+        .Str => push_text(mut a, id)
+        .Num => push_number(mut a.text, num_of(n))
+        .Bool => a.text.push_str(if n.w == 1 { "true" } else { "false" })
+        .Null | .NullExpr => a.text.push_str("null")
+        .Undefined => a.text.push_str("undefined")
+        .Arr => {
+            for i in 0..n.n.to_u64() {
+                if i > 0 { a.text.push_byte(',') }
+                let item = kid(a, n.w + i)
+                if !is_nullish(item) { push_string(mut a, item) }
+            }
+        }
+        _ => a.text.push_str("[object Object]")
+    }
+}
+
+priv fn as_string(mut a: Arena, id: u32) -> u32 {
+    if at(a, id).tag == .Str { return id }
+    let from = a.text.len()
+    push_string(mut a, id)
+    end_text(mut a, from)
+}
+
+priv fn loose_equal(mut a: Arena, x: u32, y: u32) -> bool {
+    if is_nullish(x) || is_nullish(y) { return is_nullish(x) && is_nullish(y) }
+    let n = at(a, x)
+    let m = at(a, y)
+    if n.tag == m.tag {
+        return match n.tag {
+            .Num => num_of(n) == num_of(m)
+            .Str => same_text(a, x, y)
+            _ => x == y
+        }
+    }
+    let scalar_x = n.tag == .Num || n.tag == .Str || n.tag == .Bool
+    let scalar_y = m.tag == .Num || m.tag == .Str || m.tag == .Bool
+    if !scalar_x && !scalar_y { return false }
+    let l = if scalar_x { x } else { as_string(mut a, x) }
+    let r = if scalar_y { y } else { as_string(mut a, y) }
+    if at(a, l).tag == .Str && at(a, r).tag == .Str { return same_text(a, l, r) }
+    strict_num(a, l) == strict_num(a, r)
+}
+
+priv fn strict_num(a: Arena, id: u32) -> f64 {
+    if at(a, id).tag == .Str { parse_number(text_of(a, id)) } else { to_num(a, id) }
+}
+
+priv fn substitute(mut a: Arena, id: u32, name: u32, value: u32) -> u32 {
+    let n = at(a, id)
+    match n.tag {
+        .Ref => if n.n == name { if is_nullish(value) { NULL_EXPR } else { value } } else { id }
+        .Member => {
+            let x = substitute(mut a, n.n, name, value)
+            if at(a, x).tag == .Obj {
+                let hit = field_id(a, x, n.w.to_u32())
+                if hit != NONE { return if is_nullish(hit) { NULL_EXPR } else { hit } }
+            }
+            if x == n.n { id } else { add(mut a, .Member, 0, x, n.w) }
+        }
+        .Binary | .Index => {
+            let x = substitute(mut a, n.n, name, value)
+            let y = substitute(mut a, n.w.to_u32(), name, value)
+            if x == n.n && y == n.w.to_u32() { id } else { add(mut a, n.tag, n.op, x, y.to_u64()) }
+        }
+        .Unary | .Assign => {
+            let x = substitute(mut a, n.w.to_u32(), name, value)
+            if x == n.w.to_u32() { id } else { add(mut a, n.tag, n.op, n.n, x.to_u64()) }
+        }
+        .Arr | .Obj | .Cond => {
+            let base = a.stack.len()
+            let width: u64 = if n.tag == .Obj { 2 } else { 1 }
+            let same = true
+            for i in 0..n.n.to_u64() * width {
+                let child = kid(a, n.w + i)
+                let next = if width == 2 && i % 2 == 0 { child } else { substitute(mut a, child, name, value) }
+                same = same && next == child
+                a.stack.push(next)
+            }
+            if same { a.stack.truncate(base); return id }
+            let from = end_list(mut a, base)
+            add(mut a, n.tag, 0, n.n, from)
+        }
+        .Call => {
+            let c = call_of(a, n)
+            let args = substitute(mut a, c.args, name, value)
+            let named = if c.named == 0 { 0 } else { substitute(mut a, c.named, name, value) }
+            if args == c.args && named == c.named { id } else { add_call(mut a, CallData { args, named, ..c }) }
+        }
+        _ => id
+    }
+}
+
+priv fn state_value(p: Parser, name: u32) -> u32 {
+    let slot = get_at(p.state_of, name).to_u64()
+    if slot == 0 { NULL } else { non_null(p.states[slot - 1].value) }
+}
+
+priv fn eval_call(mut p: Parser, c: CallData) -> u32 {
+    if c.name >= NAME_RUN { return NULL }
+    if c.name == NAME_EACH { return eval_each(mut p, c) }
+    let args = at(p.lib.arena, c.args)
+    let v: [u32; 4] = [UNDEFINED; 4]
+    for i in 0..(if args.n > 4 { 4 } else { args.n.to_u64() }) { v[i] = eval(mut p, kid(p.lib.arena, args.w + i)) }
+    run_builtin(mut p.lib.arena, c.name, v)
+}
+
+priv fn eval_each(mut p: Parser, c: CallData) -> u32 {
+    let args = at(p.lib.arena, c.args)
+    let base = p.lib.arena.stack.len()
+    if args.n < 3 { return end_arr(mut p.lib.arena, base) }
+    let n = at(p.lib.arena, eval(mut p, kid(p.lib.arena, args.w)))
+    let variable = if n.tag == .Arr { loop_name(mut p.lib.arena, kid(p.lib.arena, args.w + 1)) } else { NONE }
+    if variable == NONE { return end_arr(mut p.lib.arena, base) }
+    for i in 0..n.n.to_u64() {
+        let body = substitute(mut p.lib.arena, kid(p.lib.arena, args.w + 2), variable, kid(p.lib.arena, n.w + i))
+        let v = eval(mut p, body)
+        p.lib.arena.stack.push(v)
+    }
+    end_arr(mut p.lib.arena, base)
+}

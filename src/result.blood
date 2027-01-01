@@ -1,0 +1,510 @@
+/// From parsed statements to a result: pick the entry, lower it, and collect state, requests,
+/// orphans and problems.
+namespace openui
+
+priv fn clear_states(mut p: Parser) {
+    for s in p.states { p.state_of[s.name.to_u64()] = 0 }
+    p.states.clear()
+}
+
+priv fn clear_result(mut p: Parser) {
+    clear_states(mut p)
+    p.root = NULL
+    p.root_expr = NONE
+    p.partial = true
+    p.count = 0
+    p.unresolved.clear()
+    p.orphaned.clear()
+    p.issues.clear()
+    p.queries.clear()
+    p.mutations.clear()
+    p.current = NONE
+    p.round += 1
+}
+
+priv fn build(mut p: Parser, growing: u32) {
+    p.depth = 0
+    p.deepest = 0
+    p.work = 0
+    // A replaced statement can be part of any kept value.
+    let reuse = p.replaced.is_empty()
+    p.lib.arena.partial = p.partial
+    for i in 0..p.statements.len() {
+        p.statements[i].reached = false
+        p.statements[i].visiting = false
+        p.statements[i].as_value = if reuse { p.statements[i].kept } else { NONE }
+        p.statements[i].as_expr = NONE
+    }
+    let entry = statement_index(p, NAME_ROOT)
+    let fallback = entry == 0
+    if fallback && p.lib.root != NONE {
+        for i in 0..p.statements.len() {
+            let s = p.statements[i]
+            let n = at(p.lib.arena, s.expr)
+            if s.kind == .Value && n.tag == .Call && is_component_call(call_of(p.lib.arena, n)) && call_of(p.lib.arena, n).name == p.lib.root {
+                entry = i.to_u32() + 1
+                break
+            }
+        }
+    }
+    let entry_name = if entry == 0 { NONE } else { p.statements[entry.to_u64() - 1].name }
+    p.current = entry_name
+    if entry != 0 {
+        let v = lower(mut p, p.statements[entry.to_u64() - 1].expr)
+        let t = at(p.lib.arena, v).tag
+        if t == .Element { p.root = with_statement(mut p.lib.arena, v, entry_name) }
+        else if is_expr(t) && has_component(mut p, v) { p.root_expr = v }
+    }
+    collect(mut p, growing)
+    p.current = entry_name
+    report_entry(mut p, entry, fallback)
+    if entry != 0 {
+        for i in 0..p.statements.len() {
+            let s = p.statements[i]
+            if s.kind == .Value && !s.reached && i + 1 != entry.to_u64() { p.orphaned.push(s.name) }
+        }
+    }
+}
+
+priv fn report_entry(mut p: Parser, entry: u32, fallback: bool) {
+    let component = if p.lib.root == NONE { EMPTY_TEXT } else { name_text(p.lib.arena, p.lib.root) }
+    let shown = p.root != NULL
+    if entry != 0 && !shown && p.root_expr == NONE && !leads_to_component(p, entry) {
+        report_text(mut p, .NoRoot, component, "root does not evaluate to a component", 0, "", 0)
+    } else if fallback && shown {
+        report_text(mut p, .NoRoot, component,
+            "No root statement. Rendering the first statement that calls the root component ", component, "", 0)
+        p.issues[p.issues.len() - 1].warning = true
+    } else if fallback {
+        if p.lib.root == NONE { report_text(mut p, .NoRoot, component, "No root statement", 0, "", 0) }
+        else { report_text(mut p, .NoRoot, component, "No root statement, and no statement calls the root component ", component, "", 0) }
+    }
+}
+
+priv fn leads_to_component(p: Parser, entry: u32) -> bool {
+    let index = entry
+    for _ in 0..p.statements.len() + 1 {
+        if index == 0 { return false }
+        let n = at(p.lib.arena, p.statements[index.to_u64() - 1].expr)
+        if n.tag == .Call { return is_component_call(call_of(p.lib.arena, n)) }
+        if n.tag != .Ref { return false }
+        index = statement_index(p, n.n)
+    }
+    false
+}
+
+priv fn has_component(mut p: Parser, id: u32) -> bool {
+    p.order.clear()
+    flatten(mut p.lib.arena, id, mut p.order)
+    for i in p.order {
+        let n = at(p.lib.arena, i)
+        if n.tag == .Call && is_component_call(call_of(p.lib.arena, n)) { return true }
+    }
+    false
+}
+
+priv fn collect(mut p: Parser, growing: u32) {
+    let entry = p.current
+    for i in 0..p.statements.len() {
+        let s = p.statements[i]
+        match s.kind {
+            .Value => {}
+            .State => {
+                p.current = s.name
+                let v = lower(mut p, s.expr)
+                let value = state_default(mut p, v)
+                p.current = entry
+                add_state(mut p, s.name, value)
+            }
+            .Query | .Mutation => {
+                p.current = s.name
+                let args = at(p.lib.arena, call_of(p.lib.arena, at(p.lib.arena, s.expr)).args)
+                let base = p.lib.arena.stack.len()
+                for j in 0..args.n.to_u64() {
+                    let arg = lower_expr(mut p, kid(p.lib.arena, args.w + j))
+                    p.lib.arena.stack.push(arg)
+                }
+                let from = end_list(mut p.lib.arena, base)
+                let request = Request { name: s.name, args: Span { from, n: args.n.to_u64() } }
+                p.current = entry
+                if s.kind == .Query { p.queries.push(request) } else { p.mutations.push(request) }
+            }
+        }
+    }
+    report_cycles(mut p)
+    for i in 0..p.statements.len() {
+        let s = p.statements[i]
+        if !s.stateful { continue }
+        p.order.clear()
+        flatten(mut p.lib.arena, s.expr, mut p.order)
+        for j in 0..p.order.len() {
+            let n = at(p.lib.arena, p.order[j])
+            if n.tag != .State || (growing != 0 && s.pending && n.n == growing) { continue }
+            if get_at(p.state_of, n.n) == 0 { add_state(mut p, n.n, NULL) }
+        }
+    }
+}
+
+priv fn add_state(mut p: Parser, name: u32, value: u32) {
+    p.states.push(StateValue { name, value })
+    let index = p.states.len().to_u32()
+    set_at(mut p.state_of, name, index)
+}
+
+/// A default is worked out once, from the defaults above it. Queries read as null there, and so does
+/// anything that calls the library's own functions, which only exist in the client.
+priv fn state_default(mut p: Parser, id: u32) -> u32 {
+    let n = at(p.lib.arena, id)
+    if is_expr(n.tag) {
+        p.order.clear()
+        flatten(mut p.lib.arena, id, mut p.order)
+        for i in p.order {
+            let m = at(p.lib.arena, i)
+            if m.tag == .Call && call_of(p.lib.arena, m).name >= NAME_RUN { return NULL }
+        }
+        return eval(mut p, id)
+    }
+    if n.tag != .Arr && n.tag != .Obj { return id }
+    if !is_dynamic(mut p.lib.arena, id) || !may_go_on(mut p) { return id }
+    let width: u64 = if n.tag == .Obj { 2 } else { 1 }
+    let base = p.lib.arena.stack.len()
+    for i in 0..n.n.to_u64() * width {
+        let child = kid(p.lib.arena, n.w + i)
+        let v = if width == 2 && i % 2 == 0 { child } else { state_default(mut p, child) }
+        p.lib.arena.stack.push(v)
+    }
+    if width == 2 { end_obj(mut p.lib.arena, base) } else { end_arr(mut p.lib.arena, base) }
+}
+
+priv fn waits_for(mut p: Parser, q: Request, mut out: Vec<u32>) {
+    out.clear()
+    p.order.clear()
+    for i in 0..(if q.args.n < 2 { q.args.n } else { 2 }) { flatten(mut p.lib.arena, kid(p.lib.arena, q.args.from + i), mut p.order) }
+    for i in p.order {
+        let n = at(p.lib.arena, i)
+        if n.tag == .Source && n.op == 0 && !out.contains(n.n) { out.push(n.n) }
+    }
+}
+
+@derive(Copy)
+priv struct Visit { priv query: u64, priv from: u64, priv to: u64 }
+
+priv fn report_cycles(mut p: Parser) {
+    let reads = false
+    for i in 0..p.queries.len() {
+        let q = p.queries[i]
+        for j in 0..(if q.args.n < 2 { q.args.n } else { 2 }) {
+            reads = reads || is_expr(at(p.lib.arena, kid(p.lib.arena, q.args.from + j)).tag) || at(p.lib.arena, kid(p.lib.arena, q.args.from + j)).n > 0
+        }
+    }
+    if !reads { return }
+    let edges: Vec<u64> = []
+    let spans: Vec<Span> = []
+    let names: Vec<u32> = []
+    let any = false
+    for i in 0..p.queries.len() {
+        waits_for(mut p, p.queries[i], mut names)
+        let from = edges.len()
+        for name in names {
+            for j in 0..p.queries.len() { if p.queries[j].name == name { edges.push(j); any = true } }
+        }
+        spans.push(Span { from, n: edges.len() - from })
+    }
+    if !any { return }
+    let done: Vec<bool> = Vec.filled(p.queries.len(), false)
+    let path: Vec<Visit> = []
+    for start in 0..p.queries.len() {
+        if done[start] { continue }
+        path.push(Visit { query: start, from: spans[start].from, to: spans[start].from + spans[start].n })
+        while !path.is_empty() {
+            let top = path.len() - 1
+            let v = path[top]
+            if v.from == v.to {
+                done[v.query] = true
+                path.truncate(top)
+                continue
+            }
+            path[top].from += 1
+            let next = edges[v.from]
+            let hit = std.u64.MAX
+            for i in 0..path.len() { if path[i].query == next && hit == std.u64.MAX { hit = i } }
+            if hit != std.u64.MAX {
+                let cycle: Vec<u64> = []
+                for i in hit..path.len() { cycle.push(path[i].query) }
+                cycle.sort()
+                report_cycle(mut p, cycle)
+            } else if !done[next] {
+                path.push(Visit { query: next, from: spans[next].from, to: spans[next].from + spans[next].n })
+            }
+        }
+    }
+}
+
+priv fn report_cycle(mut p: Parser, cycle: Vec<u64>) {
+    let outer = p.current
+    p.current = p.queries[cycle[0]].name
+    let from = p.lib.arena.text.len()
+    p.lib.arena.text.push_str("Queries ")
+    for i in 0..cycle.len() {
+        if i > 0 { p.lib.arena.text.push_str(", ") }
+        let name = p.queries[cycle[i]].name
+        push_text(mut p.lib.arena, name_text(p.lib.arena, name))
+    }
+    p.lib.arena.text.push_str(" read each other's results, so none of them can run first. They do not run")
+    report(mut p, .QueryCycle, name_text(p.lib.arena, NAME_QUERY), from)
+    p.current = outer
+}
+
+/// What a [[Value]] is.
+@derive(Copy, Eq, Show)
+pub enum ValueKind { Null, Bool, Number, Text, List, Object, Component, Expression }
+
+/// A problem in the program.
+pub struct Issue {
+    pub code: Code
+    /// The component, function or action it is about.
+    pub component: str
+    /// Where in the component's props, as a JSON pointer.
+    pub path: str
+    pub message: str
+    /// The statement to fix, when known.
+    pub statement: Option<str>
+    /// The program still renders.
+    pub warning: bool
+}
+
+/// The root component, before evaluation. `.None` until there is one, or when the program picks it
+/// at runtime.
+pub fn Parser.root(p: Parser) -> Option<Value> { if p.root == NULL { .None } else { .Some(value(p, p.root)) } }
+
+/// How many problems the program has.
+pub fn Parser.issue_count(p: Parser) -> u64 { p.issues.len() }
+
+pub fn Parser.issue(p: Parser, i: u64) -> Option<Issue> {
+    if i >= p.issues.len() { return .None }
+    let e = p.issues[i]
+    .Some(Issue {
+        code: e.code, component: str_of(p, e.component), path: str_of(p, e.path), message: str_of(p, e.message),
+        statement: if e.statement == NONE { .None } else { .Some(str_of(p, name_text(p.lib.arena, e.statement))) },
+        warning: e.warning
+    })
+}
+
+priv fn str_of(p: Parser, id: u32) -> str { std.text.from_utf8_lossy(text_of(p.lib.arena, id)) }
+
+pub fn Parser.kind(p: Parser, v: Value) -> ValueKind {
+    match at(p.lib.arena, node_of(p, v)).tag {
+        .Undefined | .Null => .Null
+        .Bool => .Bool
+        .Num => .Number
+        .Str => .Text
+        .Arr => .List
+        .Obj => .Object
+        .Element => .Component
+        _ => .Expression
+    }
+}
+
+pub fn Value.null() -> Value { Value { id: NULL, round: 0 } }
+
+/// A component's name, such as `Card`.
+pub fn Parser.component(p: Parser, v: Value) -> Option<str> {
+    let n = at(p.lib.arena, node_of(p, v))
+    if n.tag != .Element { return .None }
+    .Some(str_of(p, name_text(p.lib.arena, p.lib.arena.elements[n.w].kind)))
+}
+
+/// A component's prop or an object's field.
+pub fn Parser.get(p: Parser, v: Value, key: str) -> Option<Value> {
+    let n = at(p.lib.arena, node_of(p, v))
+    let from = if n.tag == .Element { p.lib.arena.elements[n.w].props } else { node_of(p, v) }
+    let hit = field(p.lib.arena, from, key)
+    if hit == NONE { .None } else { .Some(value(p, hit)) }
+}
+
+/// Items of a list, or fields of an object or component.
+pub fn Parser.len(p: Parser, v: Value) -> u64 {
+    let n = at(p.lib.arena, node_of(p, v))
+    match n.tag {
+        .Arr | .Obj => n.n.to_u64()
+        .Element => at(p.lib.arena, p.lib.arena.elements[n.w].props).n.to_u64()
+        _ => 0
+    }
+}
+
+pub fn Parser.item(p: Parser, v: Value, i: u64) -> Option<Value> {
+    let n = at(p.lib.arena, node_of(p, v))
+    if n.tag != .Arr || i >= n.n.to_u64() { return .None }
+    .Some(value(p, kid(p.lib.arena, n.w + i)))
+}
+
+/// A text's bytes, without copying.
+pub fn Parser.as_bytes(p: Parser, v: Value) -> Option<[u8]> {
+    if at(p.lib.arena, node_of(p, v)).tag != .Str { return .None }
+    .Some(text_of(p.lib.arena, node_of(p, v)))
+}
+
+/// A text, copied. Texts up to 23 bytes copy without allocating.
+pub fn Parser.to_str(p: Parser, v: Value) -> Option<str> {
+    if at(p.lib.arena, node_of(p, v)).tag != .Str { return .None }
+    .Some(str_of(p, node_of(p, v)))
+}
+
+pub fn Parser.as_f64(p: Parser, v: Value) -> Option<f64> {
+    let n = at(p.lib.arena, node_of(p, v))
+    if n.tag == .Num { .Some(num_of(n)) } else { .None }
+}
+
+pub fn Parser.as_bool(p: Parser, v: Value) -> Option<bool> {
+    let n = at(p.lib.arena, node_of(p, v))
+    if n.tag == .Bool { .Some(n.w == 1) } else { .None }
+}
+
+/// Append a value as JSON.
+pub fn Parser.write_value(p: Parser, v: Value, mut out: std.bytes.Bytes) { write_plain(mut out, p.lib.arena, node_of(p, v)) }
+
+/// Append the whole result as JSON, in the shape of lang-core's `ParseResult`.
+pub fn Parser.write_json(mut p: Parser, mut out: std.bytes.Bytes) {
+    out.push_str("{\"root\":")
+    write_plain(mut out, p.lib.arena, p.root)
+    if p.root_expr != NONE {
+        out.push_str(",\"rootExpression\":")
+        write_expr(mut out, p.lib.arena, p.root_expr)
+    }
+    out.push_str(if p.partial { ",\"meta\":{\"incomplete\":true,\"unresolved\":" } else { ",\"meta\":{\"incomplete\":false,\"unresolved\":" })
+    write_names(mut out, p.lib.arena, p.unresolved)
+    out.push_str(",\"orphaned\":")
+    write_names(mut out, p.lib.arena, p.orphaned)
+    out.push_str(",\"statementCount\":")
+    out.push_u64(p.count)
+    out.push_str(",\"errors\":[")
+    for i in 0..p.issues.len() {
+        if i > 0 { out.push_byte(',') }
+        write_issue(mut out, p, p.issues[i])
+    }
+    out.push_str("]},\"stateDeclarations\":")
+    write_states(mut out, p, p.states)
+    out.push_str(",\"queryStatements\":[")
+    let names: Vec<u32> = []
+    for i in 0..p.queries.len() {
+        let q = p.queries[i]
+        if i > 0 { out.push_byte(',') }
+        write_request(mut out, p.lib.arena, q, ["toolAST", "argsAST", "defaultsAST", "refreshAST"])
+        query_state(mut p, q, mut names)
+        if !names.is_empty() { out.push_str(",\"deps\":"); write_names(mut out, p.lib.arena, names) }
+        waits_for(mut p, q, mut names)
+        if !names.is_empty() { out.push_str(",\"waitFor\":"); write_names(mut out, p.lib.arena, names) }
+        out.push_str(",\"complete\":true}")
+    }
+    out.push_str("],\"mutationStatements\":[")
+    for i in 0..p.mutations.len() {
+        if i > 0 { out.push_byte(',') }
+        write_request(mut out, p.lib.arena, p.mutations[i], ["toolAST", "argsAST"])
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn query_state(mut p: Parser, q: Request, mut names: Vec<u32>) {
+    names.clear()
+    if q.args.n < 2 { return }
+    p.order.clear()
+    flatten(mut p.lib.arena, kid(p.lib.arena, q.args.from + 1), mut p.order)
+    for i in p.order {
+        let n = at(p.lib.arena, i)
+        if n.tag == .State && !names.contains(n.n) { names.push(n.n) }
+    }
+}
+
+priv fn write_request(mut out: std.bytes.Bytes, a: Arena, r: Request, labels: [str]) {
+    out.push_str("{\"statementId\":")
+    push_quoted(mut out, text_of(a, name_text(a, r.name)))
+    for i in 0..labels.len {
+        out.push_str(",\"")
+        out.push_str(labels[i])
+        out.push_str("\":")
+        if i < r.args.n { write_expr(mut out, a, kid(a, r.args.from + i)) } else { out.push_str("null") }
+    }
+}
+
+priv fn write_names(mut out: std.bytes.Bytes, a: Arena, names: Vec<u32>) {
+    out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        push_quoted(mut out, text_of(a, name_text(a, names[i])))
+    }
+    out.push_byte(']')
+}
+
+priv fn write_states(mut out: std.bytes.Bytes, p: Parser, states: Vec<StateValue>) {
+    out.push_byte('{')
+    let first = true
+    for s in states {
+        if s.value == UNDEFINED { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        push_quoted(mut out, text_of(p.lib.arena, name_text(p.lib.arena, s.name)))
+        out.push_byte(':')
+        write_plain(mut out, p.lib.arena, s.value)
+    }
+    out.push_byte('}')
+}
+
+priv fn write_issue(mut out: std.bytes.Bytes, p: Parser, e: IssueData) {
+    out.push_str("{\"code\":\"")
+    out.push_str(e.code.name())
+    out.push_str("\",\"component\":")
+    push_quoted(mut out, text_of(p.lib.arena, e.component))
+    out.push_str(",\"path\":")
+    push_quoted(mut out, text_of(p.lib.arena, e.path))
+    out.push_str(",\"message\":")
+    push_quoted(mut out, text_of(p.lib.arena, e.message))
+    if e.statement != NONE {
+        out.push_str(",\"statementId\":")
+        push_quoted(mut out, text_of(p.lib.arena, name_text(p.lib.arena, e.statement)))
+    }
+    if e.warning { out.push_str(",\"severity\":\"warning\"") }
+    out.push_byte('}')
+}
+
+@inline
+priv fn value(p: Parser, id: u32) -> Value { Value { id, round: p.round } }
+
+@inline
+priv fn node_of(p: Parser, v: Value) -> u32 {
+    if v.id <= EMPTY_TEXT || (v.round == p.round && v.id.to_u64() < p.lib.arena.nodes.len()) { v.id } else { NULL }
+}
+
+/// The default a `$$state` name starts with.
+pub fn Parser.state(p: Parser, name: str) -> Option<Value> {
+    for s in p.states { if same_bytes(text_of(p.lib.arena, name_text(p.lib.arena, s.name)), name) { return .Some(value(p, s.value)) } }
+    .None
+}
+
+/// Whether the text ends inside a string or bracket.
+pub fn Parser.is_incomplete(p: Parser) -> bool { p.partial }
+
+/// Names the program uses but never defines, and statements it defines but never uses.
+pub fn Parser.unresolved(p: Parser) -> Vec<str> { names_of(p, p.unresolved) }
+
+pub fn Parser.orphaned(p: Parser) -> Vec<str> { names_of(p, p.orphaned) }
+
+/// A field's name, and its value, by position in an object or component.
+pub fn Parser.key_at(p: Parser, v: Value, i: u64) -> Option<str> {
+    let n = fields_of(p, v)
+    if n.tag != .Obj || i >= n.n.to_u64() { return .None }
+    .Some(str_of(p, kid(p.lib.arena, n.w + i * 2)))
+}
+
+pub fn Parser.value_at(p: Parser, v: Value, i: u64) -> Option<Value> {
+    let n = fields_of(p, v)
+    if n.tag != .Obj || i >= n.n.to_u64() { return .None }
+    .Some(value(p, kid(p.lib.arena, n.w + i * 2 + 1)))
+}
+
+priv fn names_of(p: Parser, names: Vec<u32>) -> Vec<str> { [str_of(p, name_text(p.lib.arena, n)) for n in names] }
+
+priv fn fields_of(p: Parser, v: Value) -> Node {
+    let n = at(p.lib.arena, node_of(p, v))
+    if n.tag == .Element { at(p.lib.arena, p.lib.arena.elements[n.w].props) } else { n }
+}
